@@ -67,6 +67,11 @@ class TPUv5e8Stage2Config:
     checkpoint_every_steps: int = 200
     max_run_hours: float = 9.5  # Safe handoff buffer inside 10h slice / 12h Kaggle cap
     dtype: str = "bfloat16"
+    # Verified 2025-2026 zero-bloat frontier training upgrades (frontier_2026_upgrades.py)
+    enable_joint_tah2_lookahead: bool = True  # Train TaH2 depth decider jointly in Stage 2 (not frozen!)
+    enable_bf16_stochastic_rounding: bool = True  # Prevent BF16 RTN weight sticking at 1e-6 RLVR LR
+    enable_alp_length_penalty: bool = True  # Solve-rate-adaptive length penalty in Stage 3 RLVR
+    enable_kv4_rl_rollout_cache: bool = True  # INT4 KV + INT8 sink/recent for 1.8x-1.97x rollout speed
 
 
 def estimate_tpu_v5e8_full22l_hbm_gib(cfg: TPUv5e8Stage2Config = TPUv5e8Stage2Config()) -> Dict[str, Any]:

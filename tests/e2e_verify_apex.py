@@ -2699,6 +2699,45 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         )
     )
 
+    # ------------------------------------------------------------------
+    # 6Q. 2025-2026 Zero-Bloat Frontier Upgrades (BF16+SR, TaH2, ALP+KV4-RL, FTPO, DenseSteer)
+    # ------------------------------------------------------------------
+    rc_f26, f26j, err_f26, ms_f26 = _run_py_selftest(PYTHON_DIR / "apex" / "frontier_2026_upgrades.py")
+    f26_sr = f26j.get("bf16_sr", {}) if isinstance(f26j, dict) else {}
+    f26_tah2 = f26j.get("tah2_lookahead", {}) if isinstance(f26j, dict) else {}
+    f26_alp = f26j.get("alp_kv4_rl", {}) if isinstance(f26j, dict) else {}
+    f26_ftpo = f26j.get("ftpo_antislop", {}) if isinstance(f26j, dict) else {}
+    f26_ds = f26j.get("densesteer", {}) if isinstance(f26j, dict) else {}
+    f26_ok = (
+        rc_f26 == 0
+        and bool(f26j.get("passed", False))
+        and bool(f26_sr.get("passed", False))
+        and bool(f26_tah2.get("passed", False))
+        and bool(f26_alp.get("passed", False))
+        and bool(f26_ftpo.get("passed", False))
+        and bool(f26_ds.get("passed", False))
+    )
+    checks.append(
+        CheckResult(
+            name="frontier_2026_zero_bloat_upgrades",
+            passed=f26_ok,
+            detail=(
+                f"rc={rc_f26}, bf16_sr_err={round(float(f26_sr.get('sr_rel_error', 0.0))*100, 2)}%, "
+                f"tah2_flops_saved={f26_tah2.get('extra_loop_flops_saved_pct')}%, "
+                f"kv4_cos={f26_alp.get('kv4_rl', {}).get('cosine_fidelity')} ({f26_alp.get('kv4_rl', {}).get('kv_bandwidth_reduction_x')}x), "
+                f"ftpo_slop_drop={f26_ftpo.get('slop_reduction_pct')}%, "
+                f"densesteer_gain=+{f26_ds.get('alignment_gain')} ({f26_ds.get('vector_bytes')}B), "
+                f"elapsed={ms_f26:.0f}ms"
+                + (f" err={err_f26[:100]}" if rc_f26 != 0 else "")
+            ),
+            metrics={
+                "tah2_flops_saved_pct": f26_tah2.get("extra_loop_flops_saved_pct"),
+                "ftpo_slop_drop_pct": f26_ftpo.get("slop_reduction_pct"),
+                "densesteer_gain": f26_ds.get("alignment_gain"),
+            },
+        )
+    )
+
     return GateResult(
         gate_id=6,
         title="Full v2.5 + Stage 4/5/6 + TRC Pod Trainer + Demo + Rust Parity Gate",
