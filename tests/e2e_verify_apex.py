@@ -2820,6 +2820,63 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         )
     )
 
+    # ------------------------------------------------------------------
+    # 6U. Modal 1x H100 80 GB Checkpoint E Agentic Code & Terminal-Bench RLVR Runner
+    # ------------------------------------------------------------------
+    rc_ce, cej, err_ce, ms_ce = _run_py_selftest(REPO_ROOT / "notebooks" / "modal_h100_ckpt_e_agentic_rlvr.py")
+    ce_vram = cej.get("vram", {}) if isinstance(cej, dict) else {}
+    ce_ok = (
+        rc_ce == 0
+        and bool(cej.get("passed", False))
+        and bool(ce_vram.get("fits_h100_80gb", False))
+        and bool(cej.get("kill_switch_ok", False))
+        and bool(cej.get("code_sandbox_ok", False))
+        and bool(cej.get("terminal_sandbox_ok", False))
+        and bool(cej.get("bf16_sr_ok", False))
+    )
+    checks.append(
+        CheckResult(
+            name="modal_h100_ckpt_e_agentic_rlvr_dryrun",
+            passed=ce_ok,
+            detail=(
+                f"rc={rc_ce}, h100_peak={ce_vram.get('peak_gib')}GiB (headroom={ce_vram.get('headroom_gib')}GiB), "
+                f"kill_switch={cej.get('kill_switch_ok')} (${cej.get('kill_switch_cap_usd')}), "
+                f"code_sbx={cej.get('code_sandbox_ok')}, term_sbx={cej.get('terminal_sandbox_ok')}, "
+                f"bf16_sr={cej.get('bf16_sr_ok')}, elapsed={ms_ce:.0f}ms"
+                + (f" err={err_ce[:100]}" if rc_ce != 0 else "")
+            ),
+            metrics={"ckpt_e_h100_peak_gib": ce_vram.get("peak_gib")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6V. Account 2 Checkpoint F Polish (FTPO + WSP + DenseSteer DSTR) & 3-Tier Eval
+    # ------------------------------------------------------------------
+    rc_cf, cfj, err_cf, ms_cf = _run_py_selftest(REPO_ROOT / "notebooks" / "kaggle_acc2_ckpt_f_polish_and_3tier_eval.py")
+    cf_ok = (
+        rc_cf == 0
+        and bool(cfj.get("passed", False))
+        and bool(cfj.get("wsp_gate_ok", False))
+        and bool(cfj.get("dstr_rust_wire_exact", False))
+        and int(cfj.get("dstr_total_bytes", 0)) == 12296
+        and bool(cfj.get("tier3_slop_blocked", False))
+    )
+    checks.append(
+        CheckResult(
+            name="acc2_ckpt_f_polish_and_3tier_eval_dryrun",
+            passed=cf_ok,
+            detail=(
+                f"rc={rc_cf}, ftpo_slop_drop={cfj.get('ftpo_slop_drop_pct')}%, "
+                f"wsp_z={cfj.get('wsp_good_z')}, dstr={cfj.get('dstr_total_bytes')}B (rust_exact={cfj.get('dstr_rust_wire_exact')}), "
+                f"proxy_max_tok={cfj.get('kaggle_proxy_max_tokens')}, "
+                f"t3_d3={cfj.get('tier3_clean_distinct3')}, slop_blocked={cfj.get('tier3_slop_blocked')}, "
+                f"elapsed={ms_cf:.0f}ms"
+                + (f" err={err_cf[:100]}" if rc_cf != 0 else "")
+            ),
+            metrics={"ckpt_f_ftpo_slop_drop_pct": cfj.get("ftpo_slop_drop_pct")},
+        )
+    )
+
     return GateResult(
         gate_id=6,
         title="Full v2.5 + Stage 4/5/6 + TRC Pod Trainer + Demo + Rust Parity Gate",
