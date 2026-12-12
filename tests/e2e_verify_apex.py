@@ -2526,6 +2526,35 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         )
     )
 
+    # ------------------------------------------------------------------
+    # 6K. Lean Attractor Equilibrium Core (Pillar 1) & Vision-Doc Graft (Pillar 3)
+    # ------------------------------------------------------------------
+    rc_av, avj, err_av, ms_av = _run_py_selftest(PYTHON_DIR / "apex" / "attractor_vision_core.py")
+    av_ok = (
+        rc_av == 0
+        and avj.get("status") == "PASS"
+        and float(avj.get("attractor_k2_bitexact_diff", 1.0)) == 0.0
+        and float(avj.get("attractor_k32_norm", 999.0)) < 15.0
+        and float(avj.get("implicit_2step_grad_cos", 0.0)) >= 0.985
+        and float(avj.get("vision_total_disk_mb", 999.0)) < 80.0
+        and float(avj.get("vision_text_only_diff", 1.0)) == 0.0
+    )
+    checks.append(
+        CheckResult(
+            name="lean_attractor_and_vision_graft_selftest",
+            passed=av_ok,
+            detail=(
+                f"k2_diff={avj.get('attractor_k2_bitexact_diff')}, "
+                f"k32_norm={avj.get('unanchored_k32_norm')}->{avj.get('attractor_k32_norm')}, "
+                f"imp2_cos={avj.get('implicit_2step_grad_cos')}, vram_cut={avj.get('implicit_vram_cut_pct')}%, "
+                f"vis_mb={avj.get('vision_total_disk_mb')}MB, vis_kv10p={avj.get('vision_kv_rq2_10pages_mb')}MB, "
+                f"elapsed={ms_av:.0f}ms"
+                + (f" err={err_av[:100]}" if rc_av != 0 else "")
+            ),
+            metrics={"attractor_imp2_cos": avj.get("implicit_2step_grad_cos"), "vision_disk_mb": avj.get("vision_total_disk_mb")},
+        )
+    )
+
     return GateResult(
         gate_id=6,
         title="Full v2.5 + Stage 4/5/6 + TRC Pod Trainer + Demo + Rust Parity Gate",

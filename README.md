@@ -185,7 +185,10 @@ All figures below were measured directly on this Linux `x86_64` AVX2 VM CPU usin
 
 | Benchmark / Invariant | Command / Test Scope | Verified Measurement |
 |---|---|---|
-| Rust Crate Unit Tests (`std` + `rayon`) | `cargo test --release --offline` | **`26 / 26` passed**, **`0` compiler warnings** (`1.73s`) |
+| Rust Crate Unit Tests (`std` + `rayon`) | `cargo test --release --offline` | **`30 / 30` passed**, **`0` compiler warnings** (includes Python↔Rust scale-aware Omniscience parity) |
+| Full 6-Gate Automated E2E QA Suite | `python3 tests/e2e_verify_apex.py` | **`43 / 43` checks PASSED** (`0` naming violations, `0` leaked secrets) |
+| Live Kaggle `2x Tesla T4` S1 Graft (`11.22h`) | `shlok071/pfr-t-apex-3b-v2-5-t4x2-graft` v1 | Student PPL **`16.014`** vs Teacher **`13.813`** (`1.1593x`; `GSM8K = 7.003`), **`1.364 GB`** `.pfrt` v2.5 `VERIFIED PASS` |
+| 4-Pillar Stress Tests (Attractor + Vision + 50K Atlas + RLVR) | `attractor_vision_core.py`, `fact_atlas_omniscience.py`, `modal_h100_rl_harness.py` | `K=32` norm `272.47 -> 9.49` (`imp2 cos=0.9902`), Vision `76.69 MB` (`0.0` text diff), 50K Atlas `8/8` (`omni -0.08 -> +0.28`), Goldilocks `12.12x` |
 | `BITCOS` Stream Compression (`3072 x 3072`) | `pfrt_apex_engine bench-bitcos --rows 3072 --cols 3072 --iters 25` | **`1.5270 bpw`** stream, **`6.40 Gweights/s`** unpack |
 | `i2s_row4_matvec` / `LoopFold-B8 I2_S` (`3072 x 3072`) | `pfrt_apex_engine bench-bitcos --rows 3072 --cols 3072 --iters 25` | **`124.67 GOPS`** (1-tok) / **`204.98 GOPS`** (`LoopFold-B8`, **`1.64x`**) |
 | `bitcos_matvec` / `LoopFold-B8 BITCOS` (`3072 x 3072`) | `pfrt_apex_engine bench-bitcos --rows 3072 --cols 3072 --iters 25` | **`10.76 GOPS`** (1-tok) / **`49.47 GOPS`** (`LoopFold-B8`, **`4.60x`**) |

@@ -2208,6 +2208,7 @@ pub struct OmniscienceGateConfig {
     pub atlas_grounding_min_conf: f64,
     pub atlas_grounding_max_hamming: u32,
     pub hamming_margin_ref: f64,
+    pub atlas_total_slots: u64,
 }
 
 impl Default for OmniscienceGateConfig {
@@ -2223,8 +2224,9 @@ impl Default for OmniscienceGateConfig {
             gate_bias: -0.35,
             answer_threshold: 0.54,
             atlas_grounding_min_conf: 0.58,
-            atlas_grounding_max_hamming: 84,
+            atlas_grounding_max_hamming: 76,
             hamming_margin_ref: 6.0,
+            atlas_total_slots: 50_000,
         }
     }
 }
@@ -2286,7 +2288,9 @@ pub fn evaluate_omniscience_gate(
 
     let hamming_gap = atlas_second_hamming.saturating_sub(atlas_min_hamming) as f64;
     let gap_factor = gate_sigmoid(0.25 * (hamming_gap - cfg.hamming_margin_ref));
-    let dist_factor = (1.0 - (atlas_min_hamming as f64) / 128.0).clamp(0.0, 1.0);
+    let slots_n = (cfg.atlas_total_slots.max(2)) as f64;
+    let h_null = (128.0 - (128.0 * slots_n.ln()).sqrt()).max(76.0);
+    let dist_factor = ((h_null - (atlas_min_hamming as f64)) / h_null.max(1.0)).clamp(0.0, 1.0);
     let conf_clamped = atlas_confidence.clamp(0.0, 1.0);
     let atlas_signal = conf_clamped * dist_factor * gap_factor;
 
@@ -3793,7 +3797,7 @@ mod tests {
         let out = evaluate_omniscience_gate(0.80, 2.40, 0.92, 24, 108, 0.8125, false, &cfg);
         assert_eq!(out.decision, OmniscienceDecision::AnswerGrounded);
         assert!(out.should_answer);
-        assert!((out.p_correct - 0.990090).abs() < 1e-5, "got p_correct={}", out.p_correct);
+        assert!((out.p_correct - 0.987924).abs() < 1e-5, "got p_correct={}", out.p_correct);
         assert!(out.expected_omniscience_ev > 0.95);
     }
 
@@ -3822,6 +3826,15 @@ mod tests {
         let out = qr.evaluate_omniscience(0.35, 3.80, 0.96, 124, &cfg);
         assert_eq!(out.decision, OmniscienceDecision::AnswerParametric);
         assert!(out.should_answer);
+    }
+
+    #[test]
+    fn test_omniscience_gate_extreme_value_50m_slot_ood_abstains() {
+        let mut cfg = OmniscienceGateConfig::default();
+        cfg.atlas_total_slots = 50_000_000;
+        let out = evaluate_omniscience_gate(2.10, 0.40, 0.70, 82, 83, 0.35, false, &cfg);
+        assert_eq!(out.decision, OmniscienceDecision::AbstainUncertain);
+        assert!(!out.should_answer);
     }
 }
 

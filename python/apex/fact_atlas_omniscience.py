@@ -110,8 +110,9 @@ class OmniscienceGateConfig:
     # A small safety margin (+0.04 -> 0.54) protects against calibration drift.
     answer_threshold: float = 0.54
     atlas_grounding_min_conf: float = 0.58
-    atlas_grounding_max_hamming: int = 84
+    atlas_grounding_max_hamming: int = 76
     hamming_margin_ref: float = 6.0
+    atlas_total_slots: int = 50_000
 
 
 @dataclasses.dataclass(frozen=True)
@@ -168,10 +169,11 @@ def evaluate_omniscience_gate(
     )
     internal_score = _sigmoid(int_z)
 
-    # Signal B: External .tfat-v2 Fact Atlas grounding (low Hamming + clear separation from 2nd match)
+    # Signal B: Scale-aware external .tfat-v2 Fact Atlas grounding (guards against Binomial extreme-value hits at 50K-50M slots)
     hamming_gap = max(0, int(atlas_second_hamming) - int(atlas_min_hamming))
     gap_factor = _sigmoid(0.25 * (float(hamming_gap) - cfg.hamming_margin_ref))
-    dist_factor = max(0.0, min(1.0, 1.0 - (float(atlas_min_hamming) / 128.0)))
+    h_null = max(76.0, 128.0 - math.sqrt(128.0 * math.log(float(max(cfg.atlas_total_slots, 2)))))
+    dist_factor = max(0.0, min(1.0, (h_null - float(atlas_min_hamming)) / max(h_null, 1.0)))
     conf_clamped = max(0.0, min(1.0, float(atlas_confidence)))
     atlas_signal = conf_clamped * dist_factor * gap_factor
 
@@ -732,6 +734,20 @@ def run_self_test() -> Dict[str, Any]:
         assert raw_net < 0.10, f"Expected weak/negative baseline net, got {raw_net:.4f}"
         assert gated_net > raw_net + 0.20, f"2-signal gate gain too small: raw={raw_net:.4f} -> gated={gated_net:.4f}"
         assert cal["metrics"]["hallu"] < 0.10, f"Hallucination rate should be <10%, got {cal['metrics']}"
+
+        # 4B. Extreme-value OOD stress test at 50M-slot scale (min_hamming=82, margin=1 must ABSTAIN!)
+        cfg_50m = OmniscienceGateConfig(atlas_total_slots=50_000_000)
+        ood_50m = evaluate_omniscience_gate(
+            token_entropy=2.10,
+            logit_margin=0.40,
+            loop_cos_sim=0.70,
+            atlas_min_hamming=82,
+            atlas_second_hamming=83,
+            atlas_confidence=0.35,
+            had_conflict=False,
+            cfg=cfg_50m,
+        )
+        assert ood_50m.decision == OmniscienceDecision.ABSTAIN_UNCERTAIN and not ood_50m.should_answer
 
         # 5. Canonical Rust-parity golden vector check
         golden_vec = evaluate_omniscience_gate(
