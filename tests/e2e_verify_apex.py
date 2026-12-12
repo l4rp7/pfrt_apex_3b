@@ -2738,6 +2738,33 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         )
     )
 
+    # ------------------------------------------------------------------
+    # 6R. Account 2 Kaggle TPU v5e-8 Checkpoint B Runner (Full-22L + Joint TaH2 + BF16+SR)
+    # ------------------------------------------------------------------
+    rc_cb, cbj, err_cb, ms_cb = _run_py_selftest(REPO_ROOT / "notebooks" / "kaggle_acc2_tpu_v5e8_stage2_ckpt_b.py")
+    cb_ok = (
+        rc_cb == 0
+        and bool(cbj.get("passed", False))
+        and bool(cbj.get("static_shapes_exact", False))
+        and bool(cbj.get("bf16_sr_moved", False))
+        and bool(cbj.get("flags", {}).get("enable_joint_tah2_lookahead", False))
+    )
+    checks.append(
+        CheckResult(
+            name="acc2_tpu_v5e8_ckpt_b_runner_dryrun",
+            passed=cb_ok,
+            detail=(
+                f"rc={rc_cb}, peak={cbj.get('hbm_peak_gib_per_chip')}GiB/chip "
+                f"(headroom={cbj.get('hbm_headroom_gib_per_chip')}GiB), "
+                f"tok/step={cbj.get('global_tokens_per_step')}, static={cbj.get('static_shapes_exact')}, "
+                f"joint_tah2_loss={cbj.get('joint_tah2_loss')}, bf16_sr={cbj.get('bf16_sr_moved')}, "
+                f"elapsed={ms_cb:.0f}ms"
+                + (f" err={err_cb[:100]}" if rc_cb != 0 else "")
+            ),
+            metrics={"ckpt_b_joint_tah2_loss": cbj.get("joint_tah2_loss")},
+        )
+    )
+
     return GateResult(
         gate_id=6,
         title="Full v2.5 + Stage 4/5/6 + TRC Pod Trainer + Demo + Rust Parity Gate",

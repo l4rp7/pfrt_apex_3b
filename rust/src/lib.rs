@@ -14,6 +14,7 @@
 //! - `loopmax`: `LoopMax` + Training-Free `DAS Mature-V` self-speculative decoder and
 //!   `verify_best_of_n` (`maj@n`) test-time compute scaling driver.
 
+pub mod frontier_2026;
 pub mod loopmax;
 pub mod model_apex;
 pub mod pfrt_v2_io;
