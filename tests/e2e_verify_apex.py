@@ -2666,6 +2666,39 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         )
     )
 
+
+    # ------------------------------------------------------------------
+    # 6P. Account 2 Kaggle TPU v5e-8 Full-22L Static-Shape XLA Trainer
+    # ------------------------------------------------------------------
+    rc_tpu, tpuj, err_tpu, ms_tpu = _run_py_selftest(PYTHON_DIR / "apex" / "stage2_tpu_v5e8_trainer.py")
+    tpu_hbm = tpuj.get("hbm_budget", {}) if isinstance(tpuj, dict) else {}
+    tpu_ok = (
+        rc_tpu == 0
+        and bool(tpuj.get("passed", False))
+        and bool(tpu_hbm.get("fits_tpu_v5e8_128gb", False))
+        and bool(tpu_hbm.get("all_22_layers_active", False))
+        and bool(tpuj.get("static_shapes_exact", False))
+        and float(tpuj.get("compat_k2_diff", 1.0)) == 0.0
+        and float(tpuj.get("loss_drop_pct", 0.0)) >= 55.0
+        and bool(tpuj.get("terma_pure", False))
+        and bool(tpuj.get("ckpt_roundtrip_ok", False))
+    )
+    checks.append(
+        CheckResult(
+            name="stage2_tpu_v5e8_full22l_static_xla",
+            passed=tpu_ok,
+            detail=(
+                f"rc={rc_tpu}, peak={tpu_hbm.get('peak_gib_per_chip')}GiB/chip "
+                f"(headroom={tpu_hbm.get('headroom_gib_per_chip')}GiB), "
+                f"all22={tpu_hbm.get('all_22_layers_active')}, static_xla={tpuj.get('static_shapes_exact')}, "
+                f"loss_drop={tpuj.get('loss_drop_pct')}%, terma={tpuj.get('terma_pure')}, "
+                f"elapsed={ms_tpu:.0f}ms"
+                + (f" err={err_tpu[:100]}" if rc_tpu != 0 else "")
+            ),
+            metrics={"tpu_v5e8_peak_gib_per_chip": tpu_hbm.get("peak_gib_per_chip")},
+        )
+    )
+
     return GateResult(
         gate_id=6,
         title="Full v2.5 + Stage 4/5/6 + TRC Pod Trainer + Demo + Rust Parity Gate",
