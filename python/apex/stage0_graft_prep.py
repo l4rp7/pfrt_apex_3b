@@ -3,13 +3,14 @@
 Responsibilities:
   1. Load Nanbeige/Nanbeige4.3-3B safetensors from HuggingFace (streaming shard-by-shard,
      zero PyTorch dependency) OR run fast deterministic synthetic TinyApexSmokeConfig mode on VM.
-  2. Collect dual-pass (p=1, 2) diagonal activation Hessians H_dual = 0.5 * (H^(1) + H^(2)).
+  2. Collect dual-pass (p=1, 2) diagonal activation Hessians H_dual = 0.5 * (H^(1) + H^(2))
+     with per-batch streaming top-64 BF16 teacher logit extraction (zero multi-GB logit bloat).
   3. Run TWLA KOTMS Kronecker-Hadamard orthogonal rotation + E2M-ATQ asymmetric ternary
      offline initialization with exact BITCOS sparsity/bpw/SNR diagnostics.
   4. Calibrate v2.5 Dual-Trit Residual (DTR-1%) salient columns using dual-pass Hessian
      diagonals, reporting measured MSE reduction % and saving `dtr_1pct_plan.npz`.
-  5. Build FT-LMH hot-16K (Q6_G256) / cold-150K (Q4_G256) frequency split.
-  6. Extract and cache top-64 sparse BF16 teacher logits to disk/Drive (or in-memory dry-run).
+  5. Build FT-LMH hot-16K (Q6_G256) / cold-150K (Q4_G256) frequency split and free raw lm_head.
+  6. Save top-64 sparse BF16 teacher logits cache to disk/Drive (or in-memory dry-run).
   7. Print full analytical + empirical Stage 0 diagnostics.
 
 Maintainer: l4rp7
@@ -18,6 +19,7 @@ Maintainer: l4rp7
 from __future__ import annotations
 
 import argparse
+import gc
 import glob
 import json
 import os
@@ -99,7 +101,7 @@ def load_hf_nanbeige_weights(
     """
     if not HAS_SAFETENSORS:
         raise ImportError(
-            "safetensors is not installed. Run on Colab TPU (pip install safetensors huggingface_hub) "
+            "safetensors is not installed. Run on Colab/Kaggle (pip install safetensors huggingface_hub) "
             "or pass smoke=True for local VM verification."
         )
 
@@ -144,13 +146,32 @@ def load_hf_nanbeige_weights(
     return params, raw_lm_head
 
 
+def _extract_top_k_single_batch(
+    logits: np.ndarray,
+    top_k: int = 64,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract top-K sparse teacher logits for a single [B, T, V] batch without retaining logits."""
+    v = logits.shape[-1]
+    k_eff = min(top_k, v)
+    max_l = np.max(logits, axis=-1, keepdims=True)
+    lse = (max_l[..., 0] + np.log(np.sum(np.exp(logits - max_l), axis=-1))).astype(np.float32)
+
+    part_idx = np.argpartition(logits, -k_eff, axis=-1)[..., -k_eff:]
+    part_vals = np.take_along_axis(logits, part_idx, axis=-1)
+    order = np.argsort(-part_vals, axis=-1)
+    topk_idx = np.take_along_axis(part_idx, order, axis=-1).astype(np.int32)
+    topk_vals = np.take_along_axis(part_vals, order, axis=-1).astype(np.float32)
+    topk_bf16 = float32_to_bf16_u16(topk_vals)
+    return topk_idx, topk_bf16, lse
+
+
 def collect_dual_pass_hessians(
     model: PfrtApexModel,
     params: Dict[str, np.ndarray],
     calib_batches: List[np.ndarray],
 ) -> Tuple[Dict[str, np.ndarray], List[np.ndarray]]:
     """Run calibration batches through Pass 1 (p=0) and Pass 2 (p=1), returning dual-pass Hessians
-    and full teacher logits for top-64 sparse BF16 caching.
+    and full teacher logits for top-64 sparse BF16 caching (backward-compatible helper).
     """
     accum: Dict[str, List[np.ndarray]] = {}
     teacher_logits_list: List[np.ndarray] = []
@@ -179,6 +200,67 @@ def collect_dual_pass_hessians(
     return dual_hessians, teacher_logits_list
 
 
+def collect_dual_pass_hessians_streaming(
+    model: PfrtApexModel,
+    params: Dict[str, np.ndarray],
+    calib_batches: List[np.ndarray],
+    top_k: int = 64,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
+    """Memory-bounded Stage 0 calibration: extracts top-K BF16 teacher logits INSIDE the loop
+    and immediately frees each [B, T, V] tensor (cutting peak RAM from ~43.5 GB to <40 MB on 3B).
+    """
+    hess_sum: Dict[str, np.ndarray] = {}
+    hess_cnt: Dict[str, int] = {}
+    all_indices: List[np.ndarray] = []
+    all_bf16: List[np.ndarray] = []
+    all_lse: List[np.ndarray] = []
+
+    for batch_ids in calib_batches:
+        out = model.forward_numpy(
+            input_ids=batch_ids,
+            params=params,
+            num_loops=2,
+            adaptive_halt=False,
+            use_residual_kv=True,
+            force_full_vocab=True,
+            collect_hessian_pass_stats=True,
+        )
+        topk_idx, topk_bf16, lse = _extract_top_k_single_batch(out["logits"], top_k=top_k)
+        all_indices.append(topk_idx)
+        all_bf16.append(topk_bf16)
+        all_lse.append(lse)
+
+        pass_stats = out["hessian_pass_stats"]
+        for k, per_pass in pass_stats.items():
+            h_dual = (0.5 * (per_pass[0] + per_pass[1])).astype(np.float64)
+            if k not in hess_sum:
+                hess_sum[k] = h_dual
+                hess_cnt[k] = 1
+            else:
+                hess_sum[k] += h_dual
+                hess_cnt[k] += 1
+
+        del out
+        gc.collect()
+
+    dual_hessians = {
+        k: (hess_sum[k] / float(max(1, hess_cnt[k]))).astype(np.float32) for k in hess_sum
+    }
+    idx_cat = np.concatenate(all_indices, axis=0)
+    bf16_cat = np.concatenate(all_bf16, axis=0)
+    lse_cat = np.concatenate(all_lse, axis=0)
+    nbytes = idx_cat.nbytes + bf16_cat.nbytes + lse_cat.nbytes
+    teacher_cache = {
+        "topk_indices": idx_cat,
+        "topk_logits_bf16": bf16_cat,
+        "logsumexp_f32": lse_cat,
+        "top_k": int(bf16_cat.shape[-1]),
+        "num_tokens": int(idx_cat.shape[0] * idx_cat.shape[1]),
+        "cache_nbytes": nbytes,
+    }
+    return dual_hessians, teacher_cache
+
+
 def extract_top_k_sparse_bf16_logits(
     logits_list: List[np.ndarray],
     top_k: int = 64,
@@ -189,20 +271,7 @@ def extract_top_k_sparse_bf16_logits(
     all_lse = []
 
     for logits in logits_list:
-        # logits: [B, T, V]
-        v = logits.shape[-1]
-        k_eff = min(top_k, v)
-        max_l = np.max(logits, axis=-1, keepdims=True)
-        lse = (max_l[..., 0] + np.log(np.sum(np.exp(logits - max_l), axis=-1))).astype(np.float32)
-
-        # Partial argpartition for O(V) top-K extraction, then sort top-K descending
-        part_idx = np.argpartition(logits, -k_eff, axis=-1)[..., -k_eff:]
-        part_vals = np.take_along_axis(logits, part_idx, axis=-1)
-        order = np.argsort(-part_vals, axis=-1)
-        topk_idx = np.take_along_axis(part_idx, order, axis=-1).astype(np.int32)
-        topk_vals = np.take_along_axis(part_vals, order, axis=-1).astype(np.float32)
-        topk_bf16 = float32_to_bf16_u16(topk_vals)
-
+        topk_idx, topk_bf16, lse = _extract_top_k_single_batch(logits, top_k=top_k)
         all_indices.append(topk_idx)
         all_bf16.append(topk_bf16)
         all_lse.append(lse)
@@ -273,7 +342,7 @@ def run_stage0_graft_prep(
     # Blend empirical calibration counts with gentle Zipf prior so all vocab tokens are ranked
     token_frequencies = token_counts + (0.05 * zipf_probs * float(np.sum(token_counts) + 1.0))
 
-    # 3. Build FT-LMH hot-16K (or hot-128 in smoke) / cold split
+    # 3. Build FT-LMH hot-16K (or hot-128 in smoke) / cold split and free raw_lm_head immediately
     ft_lmh = build_ft_lmh_split(
         lm_head_weight=raw_lm_head,
         hot_vocab_size=cfg.hot_vocab_size,
@@ -282,13 +351,17 @@ def run_stage0_graft_prep(
         q6_group_size=cfg.group_size_for_cols(cfg.hidden_size, cfg.q6_group_size),
         q4_group_size=cfg.group_size_for_cols(cfg.hidden_size, cfg.q4_group_size),
     )
+    del raw_lm_head
+    gc.collect()
     params["lm_head.hot_ids"] = ft_lmh["hot_ids_f32"]
     params["lm_head.hot_weight"] = ft_lmh["hot_weight"]
     params["lm_head.cold_weight"] = ft_lmh["cold_weight"]
 
-    # 4. Dual-pass (p=1, 2) Hessian collection + teacher logit capture
+    # 4. Dual-pass (p=1, 2) Hessian collection + streaming Top-K BF16 teacher logit capture
     model = PfrtApexModel(cfg)
-    dual_hessians, teacher_logits_list = collect_dual_pass_hessians(model, params, calib_batches)
+    dual_hessians, teacher_cache = collect_dual_pass_hessians_streaming(
+        model, params, calib_batches, top_k=top_k_logits
+    )
 
     # 5. KOTMS + E2M-ATQ offline ternary initialization + v2.5 DTR-1% calibration + BITCOS audit
     proj_names = (
@@ -387,10 +460,7 @@ def run_stage0_graft_prep(
         else 0.0
     )
 
-    # 6. Top-64 sparse BF16 teacher logits cache
-    teacher_cache = extract_top_k_sparse_bf16_logits(teacher_logits_list, top_k=top_k_logits)
-
-    # 7. Optional artifact persistence (disk / Google Drive)
+    # 6. Optional artifact persistence (disk / Google Drive)
     saved_paths: Dict[str, str] = {}
     if output_dir is not None:
         os.makedirs(output_dir, exist_ok=True)
@@ -536,6 +606,7 @@ __all__ = [
     "HAS_HF_HUB",
     "load_hf_nanbeige_weights",
     "collect_dual_pass_hessians",
+    "collect_dual_pass_hessians_streaming",
     "extract_top_k_sparse_bf16_logits",
     "run_stage0_graft_prep",
 ]

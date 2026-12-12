@@ -252,3 +252,12 @@ pfrt_apex_3b/
 - **TPU-Native Optimization & Grafting:** Blockwise 8-bit Momentum (`arXiv:2509.23106`), `Dion3` Gram Newton-Schulz (`arXiv:2609.39114`, `arXiv:2608.11612`), MLP-only `NorMuon` (`arXiv:2610.26742`), `WinQ` resets (`arXiv:2605.17471`), `WSD-Linger-Lose` (`arXiv:2609.32902`), Momentum-free `MuonRT` (`arXiv:2610.41104`)
 - **Adaptive Looping & Post-Training:** `OPD` on-policy reverse-KL (`arXiv:2609.26708`), `TaH2` lookahead adaptive halting (`arXiv:2609.35748`), `TTRL` `maj@n` GRPO (`arXiv:2504.16084`), Random-Depth Safety (`arXiv:2610.15218`)
 - **Fact Atlas, Surgical Repair & Beyond-Post-Training:** `RaBitQ` (`arXiv:2610.02652`), `UUE-L` `AntipodalRetract` (`arXiv:2611.17864`), `MIT WSP` (`arXiv:2611.09382`), `ALTER` (`arXiv:2612.16706`), `SkillVec` (`arXiv:2612.02295`), `TF-IDF` Plain-SGD (`arXiv:2510.15103`), `MIT SEAL` & per-shard microfitting (`arXiv:2506.10943`, `arXiv:2611.20258`), `Sigma-Delta Sampler` (`arXiv:2610.22621`), `RLT` (`arXiv:2611.16265`)
+
+## Free Kaggle `GPU T4 x2` (`32 GB` VRAM) Chained Multi-Account Grafting
+
+For phone-verified Kaggle accounts (`30 hrs/week` free `GPU T4 x2`, `12h` unattended per session, no identity verification required), use [`notebooks/PFRT_Apex_3B_Kaggle_T4x2.ipynb`](notebooks/PFRT_Apex_3B_Kaggle_T4x2.ipynb) backed by [`python/apex/kaggle_t4x2_graft.py`](python/apex/kaggle_t4x2_graft.py):
+
+- **Single-Process 2-GPU Pipeline (`cuda:0` + `cuda:1`):** Zero NCCL deadlocks; `9.38 GiB` peak on `cuda:0` + `9.86 GiB` peak on `cuda:1` (`>5 GiB` headroom per T4) and `~7.5 GB` / `30 GB` host RAM.
+- **Live Frozen FP16 Teacher + Full 166,144-Way Chunked KL:** 256-token chunked vocab loss (`0.55 KL + 0.30 CE + 0.10 Hidden Cosine + 0.05 OISD`), `6` simultaneous active FP32-master layers rotating across all 22 layers, `Int8FactoredOptimizer` (`1.01 B/param`), cosine progressive ternary annealing (`lambda_q: 0 -> 1`), `DTR-1%` dual-trit residual, and `L0/L21` `Q4_G256` INT4 boundary guard.
+- **Lossless 30h -> 60h -> 90h Multi-Account Chaining:** Keeps `HF_HOME=/tmp/hf_cache` (`0 B` in `/kaggle/working`), writes rolling 25-min atomic `master_resume_fp16.safetensors` (`~6.3 GB`) + `training_state.json` + audited `pfrt_apex_3b_v25.pfrt` (`~1.26 GB`) + `atlas_mid_4b/` (`~0.78 GB`) totaling `~8.5 GB` / `20 GB`, and auto-discovers prior checkpoints from `/kaggle/input/*` with exact dataset cursors.
+

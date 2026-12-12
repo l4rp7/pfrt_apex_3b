@@ -2383,6 +2383,39 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         )
     )
 
+    # ------------------------------------------------------------------
+    # 6F. Kaggle GPU T4 x2 Dual-GPU Real-Weight Graft Engine Self-Test
+    # ------------------------------------------------------------------
+    rc_t4, t4j, err_t4, ms_t4 = _run_py_selftest(PYTHON_DIR / "apex" / "kaggle_t4x2_graft.py")
+    vram3b = t4j.get("vram_audit_3b", {})
+    t4_ok = (
+        rc_t4 == 0
+        and t4j.get("status") == "PASS"
+        and bool(vram3b.get("fits_2x_t4_vram", False))
+        and bool(vram3b.get("fits_kaggle_30gb_ram", False))
+        and bool(vram3b.get("fits_kaggle_20gb_disk", False))
+        and int(t4j.get("window_coverage_layers", 0)) == 22
+        and bool(t4j.get("pfrt_smoke_audit_passed", False))
+        and int(t4j.get("pfrt_smoke_v25_tensors", 0)) > 0
+    )
+    checks.append(
+        CheckResult(
+            name="kaggle_t4x2_gpu_engine_selftest",
+            passed=t4_ok,
+            detail=(
+                f"gpu0={vram3b.get('gpu0_peak_gib')}GiB, gpu1={vram3b.get('gpu1_peak_gib')}GiB (<15GiB), "
+                f"ram={vram3b.get('host_ram_est_gb')}GB, disk={vram3b.get('kaggle_working_est_gb')}GB (<20GB), "
+                f"windows=22/22, pfrt_v25_audit={t4j.get('pfrt_smoke_audit_passed')}, elapsed={ms_t4:.0f}ms"
+                + (f" err={err_t4[:100]}" if rc_t4 != 0 else "")
+            ),
+            metrics={
+                "t4x2_gpu0_peak_gib": vram3b.get("gpu0_peak_gib"),
+                "t4x2_gpu1_peak_gib": vram3b.get("gpu1_peak_gib"),
+                "t4x2_disk_gb": vram3b.get("kaggle_working_est_gb"),
+            },
+        )
+    )
+
     return GateResult(
         gate_id=6,
         title="Full v2.5 + Stage 4/5/6 + TRC Pod Trainer + Demo + Rust Parity Gate",
