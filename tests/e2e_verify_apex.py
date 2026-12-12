@@ -2636,6 +2636,36 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         )
     )
 
+
+    # ------------------------------------------------------------------
+    # 6O. Stage 2 Teacher-Free Remodeling & Frontier Self-Distillation Engine
+    # ------------------------------------------------------------------
+    rc_s2r, s2rj, err_s2r, ms_s2r = _run_py_selftest(PYTHON_DIR / "apex" / "stage2_remodel_trainer.py")
+    s2r_vram = s2rj.get("vram", {}) if isinstance(s2rj, dict) else {}
+    s2r_ok = (
+        rc_s2r == 0
+        and bool(s2rj.get("passed", False))
+        and bool(s2r_vram.get("fits_t4x2", False))
+        and float(s2rj.get("vision_text_diff", 1.0)) == 0.0
+        and float(s2rj.get("opsd_oisd_loss_drop_pct", 0.0)) > 55.0
+        and bool(s2rj.get("terma_pure_ternary", False))
+        and bool(s2rj.get("kaggle_dataset_autodiscover", False))
+    )
+    checks.append(
+        CheckResult(
+            name="stage2_teacher_free_remodel_and_opsd_oisd",
+            passed=s2r_ok,
+            detail=(
+                f"rc={rc_s2r}, gpu0={s2r_vram.get('gpu0_peak_gib')}GiB, gpu1={s2r_vram.get('gpu1_peak_gib')}GiB, "
+                f"loss_drop={s2rj.get('opsd_oisd_loss_drop_pct')}%, vis_diff={s2rj.get('vision_text_diff')}, "
+                f"terma={s2rj.get('terma_pure_ternary')}, kaggle_ds={s2rj.get('kaggle_dataset_autodiscover')}, "
+                f"elapsed={ms_s2r:.0f}ms"
+                + (f" err={err_s2r[:100]}" if rc_s2r != 0 else "")
+            ),
+            metrics={"stage2_remodel_loss_drop_pct": s2rj.get("opsd_oisd_loss_drop_pct")},
+        )
+    )
+
     return GateResult(
         gate_id=6,
         title="Full v2.5 + Stage 4/5/6 + TRC Pod Trainer + Demo + Rust Parity Gate",
