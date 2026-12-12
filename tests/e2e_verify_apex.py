@@ -2765,6 +2765,61 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         )
     )
 
+    # ------------------------------------------------------------------
+    # 6S. Account 2 Kaggle T4x2 Checkpoint C Runner (Frozen-Backbone Vision + L-PRM + Omniscience)
+    # ------------------------------------------------------------------
+    rc_cc, ccj, err_cc, ms_cc = _run_py_selftest(REPO_ROOT / "notebooks" / "kaggle_acc2_t4x2_ckpt_c_vision_lprm.py")
+    cc_vram = ccj.get("vram", {}) if isinstance(ccj, dict) else {}
+    cc_ok = (
+        rc_cc == 0
+        and bool(ccj.get("passed", False))
+        and bool(cc_vram.get("fits_t4x2", False))
+        and float(ccj.get("text_only_max_diff", 1.0)) == 0.0
+        and float(ccj.get("vision_int8_cos", 0.0)) > 0.9995
+        and float(ccj.get("lprm_prob_separation", 0.0)) > 0.75
+    )
+    checks.append(
+        CheckResult(
+            name="acc2_t4x2_ckpt_c_vision_lprm_dryrun",
+            passed=cc_ok,
+            detail=(
+                f"rc={rc_cc}, gpu0={cc_vram.get('gpu0_peak_gib')}GiB, gpu1={cc_vram.get('gpu1_peak_gib')}GiB, "
+                f"vis_cos={ccj.get('vision_int8_cos')}, txt_diff={ccj.get('text_only_max_diff')}, "
+                f"lprm_sep={ccj.get('lprm_prob_separation')}, omni_gain=+{ccj.get('omniscience_net_gain')}, "
+                f"elapsed={ms_cc:.0f}ms"
+                + (f" err={err_cc[:100]}" if rc_cc != 0 else "")
+            ),
+            metrics={"ckpt_c_lprm_sep": ccj.get("lprm_prob_separation")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6T. Account 2 Kaggle TPU v5e-8 Checkpoint D RLVR Runner (DAPO + Goldilocks + ALP + KV4-RL + BF16+SR)
+    # ------------------------------------------------------------------
+    rc_cd, cdj, err_cd, ms_cd = _run_py_selftest(REPO_ROOT / "notebooks" / "kaggle_acc2_tpu_v5e8_stage3_ckpt_d.py")
+    cd_ok = (
+        rc_cd == 0
+        and bool(cdj.get("passed", False))
+        and bool(cdj.get("goldilocks_and_omniscience_ok", False))
+        and bool(cdj.get("bf16_sr_unstuck", False))
+        and float(cdj.get("kv4_cos_fidelity", 0.0)) > 0.993
+    )
+    checks.append(
+        CheckResult(
+            name="acc2_tpu_v5e8_ckpt_d_rlvr_dryrun",
+            passed=cd_ok,
+            detail=(
+                f"rc={rc_cd}, peak={cdj.get('hbm_peak_gib_per_chip')}GiB/chip "
+                f"(headroom={cdj.get('hbm_headroom_gib_per_chip')}GiB), "
+                f"goldilocks_omni={cdj.get('goldilocks_and_omniscience_ok')}, "
+                f"kv4={cdj.get('kv4_cos_fidelity')} ({cdj.get('kv4_bw_reduction_x')}x), "
+                f"bf16_sr={cdj.get('bf16_sr_unstuck')}, elapsed={ms_cd:.0f}ms"
+                + (f" err={err_cd[:100]}" if rc_cd != 0 else "")
+            ),
+            metrics={"ckpt_d_kv4_bw_x": cdj.get("kv4_bw_reduction_x")},
+        )
+    )
+
     return GateResult(
         gate_id=6,
         title="Full v2.5 + Stage 4/5/6 + TRC Pod Trainer + Demo + Rust Parity Gate",
