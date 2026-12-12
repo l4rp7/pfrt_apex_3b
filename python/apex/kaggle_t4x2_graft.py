@@ -193,13 +193,22 @@ class T4x2GraftConfig:
     winq_ste_clip: float = 1.5
     winq_damp_alpha: float = 0.25
 
-    # 4-Term Frontier Distillation Loss Weights
+    # 4-Term Frontier Distillation Loss Weights + Focal Top-20% Hard-Token Reverse-KL
     loss_w_kl: float = 0.55
     loss_w_ce: float = 0.30
     loss_w_hidden: float = 0.10
     loss_w_oisd: float = 0.05
     kl_temperature: float = 1.5
     oisd_temperature: float = 1.2
+    # Auto phase-aware defaults when < 0 / None:
+    #   graft    -> reverse_kl_weight=0.00, focal=False, reasoning_stream=False (100% Account-1 compat)
+    #   stage2a  -> reverse_kl_weight=0.45, focal=True,  reasoning_stream=True  (Account-2 Hours 30-50)
+    #   cooldown -> reverse_kl_weight=0.70, focal=True,  reasoning_stream=True  (Account-2 Hours 50-60)
+    reverse_kl_weight: float = -1.0
+    focal_hard_token_frac: float = 0.20
+    focal_easy_floor: float = 0.15
+    enable_focal_mining: Optional[bool] = None
+    use_reasoning_stream: Optional[bool] = None
 
     # Evaluation & Logging
     log_every_steps: int = 5
@@ -447,6 +456,172 @@ def discover_resume_checkpoint(explicit_resume_dir: str = "", working_dir: str =
     return candidates[0]
 
 
+def resolve_distill_regime(
+    phase_mode: str,
+    reverse_kl_weight: float = -1.0,
+    enable_focal_mining: Optional[bool] = None,
+    use_reasoning_stream: Optional[bool] = None,
+    focal_hard_token_frac: float = 0.20,
+    focal_easy_floor: float = 0.15,
+) -> Dict[str, Any]:
+    """Resolve phase-aware distillation regime (100% backwards-compatible for `graft`)."""
+    mode = phase_mode.strip().lower()
+    if reverse_kl_weight < 0.0:
+        if mode == "stage2a":
+            rev_w = 0.45
+        elif mode == "cooldown":
+            rev_w = 0.70
+        else:
+            rev_w = 0.0
+    else:
+        rev_w = float(min(1.0, max(0.0, reverse_kl_weight)))
+
+    focal_on = (mode in ("stage2a", "cooldown")) if enable_focal_mining is None else bool(enable_focal_mining)
+    reasoning_on = (mode in ("stage2a", "cooldown")) if use_reasoning_stream is None else bool(use_reasoning_stream)
+    hard_frac = float(min(1.0, max(0.01, focal_hard_token_frac)))
+    easy_floor = float(min(1.0, max(0.0, focal_easy_floor)))
+    return {
+        "phase_mode": mode,
+        "reverse_kl_weight": rev_w,
+        "enable_focal_mining": focal_on,
+        "use_reasoning_stream": reasoning_on,
+        "focal_hard_token_frac": hard_frac,
+        "focal_easy_floor": easy_floor,
+    }
+
+
+def compute_focal_token_weights_np(
+    kl_per_token: np.ndarray,
+    hard_frac: float = 0.20,
+    easy_floor: float = 0.15,
+) -> np.ndarray:
+    """Pure-NumPy Top-K% hard-token focal weighting normalized to exact mean == 1.0.
+
+    Concentrates gradient energy onto the highest Teacher-Student KL divergence tokens
+    (code syntax, shell flags, math transitions, <think> pivots) while keeping a non-zero
+    floor on easy tokens so fluency never collapses.
+    """
+    scores = np.asarray(kl_per_token, dtype=np.float64).reshape(-1)
+    n = int(scores.shape[0])
+    if n == 0:
+        return np.zeros((0,), dtype=np.float32)
+    frac = float(min(1.0, max(0.01, hard_frac)))
+    floor = float(min(1.0, max(0.0, easy_floor)))
+    k = max(1, min(n, int(round(n * frac))))
+    weights = np.full((n,), floor, dtype=np.float64)
+    if k >= n:
+        weights[:] = 1.0
+    else:
+        # Deterministic top-k selection using stable argsort
+        top_idx = np.argsort(-scores, kind="mergesort")[:k]
+        weights[top_idx] = 1.0
+    mean_w = float(np.mean(weights))
+    if mean_w > 0.0:
+        weights /= mean_w
+    return weights.astype(np.float32)
+
+
+def compute_focal_blended_kl_np(
+    student_logits: np.ndarray,
+    teacher_logits: np.ndarray,
+    temperature: float = 1.5,
+    reverse_kl_weight: float = 0.45,
+    enable_focal: bool = True,
+    hard_frac: float = 0.20,
+    easy_floor: float = 0.15,
+) -> Dict[str, Any]:
+    """Exact pure-NumPy reference for Focal Top-K% Hard-Token Blended Forward/Reverse KL."""
+    s = np.asarray(student_logits, dtype=np.float64) / float(temperature)
+    t = np.asarray(teacher_logits, dtype=np.float64) / float(temperature)
+    s_lse = np.max(s, axis=-1, keepdims=True)
+    s_logp = (s - s_lse) - np.log(np.sum(np.exp(s - s_lse), axis=-1, keepdims=True))
+    s_p = np.exp(s_logp)
+
+    t_lse = np.max(t, axis=-1, keepdims=True)
+    t_logp = (t - t_lse) - np.log(np.sum(np.exp(t - t_lse), axis=-1, keepdims=True))
+    t_p = np.exp(t_logp)
+
+    t2 = float(temperature) ** 2
+    kl_fwd_tok = np.maximum(0.0, np.sum(t_p * (t_logp - s_logp), axis=-1)) * t2
+    kl_rev_tok = np.maximum(0.0, np.sum(s_p * (s_logp - t_logp), axis=-1)) * t2
+
+    rev_w = float(min(1.0, max(0.0, reverse_kl_weight)))
+    blended_tok = (1.0 - rev_w) * kl_fwd_tok + rev_w * kl_rev_tok
+
+    if enable_focal:
+        w_tok = compute_focal_token_weights_np(kl_fwd_tok, hard_frac=hard_frac, easy_floor=easy_floor).astype(np.float64)
+    else:
+        w_tok = np.ones_like(kl_fwd_tok, dtype=np.float64)
+
+    n = int(kl_fwd_tok.shape[0])
+    k = max(1, min(n, int(round(n * float(min(1.0, max(0.01, hard_frac)))))))
+    top_idx = np.argsort(-kl_fwd_tok, kind="mergesort")[:k]
+    hard_weight_share = float(np.sum(w_tok[top_idx]) / max(float(np.sum(w_tok)), 1e-12))
+
+    return {
+        "kl_blended": float(np.mean(w_tok * blended_tok)),
+        "kl_fwd": float(np.mean(w_tok * kl_fwd_tok)),
+        "kl_rev": float(np.mean(w_tok * kl_rev_tok)),
+        "kl_fwd_unweighted": float(np.mean(kl_fwd_tok)),
+        "kl_rev_unweighted": float(np.mean(kl_rev_tok)),
+        "weights_mean": float(np.mean(w_tok)),
+        "hard_weight_share": hard_weight_share,
+    }
+
+
+def extract_text_from_hf_row(
+    row: Mapping[str, Any],
+    preferred_col: str = "text",
+    tokenizer: Any = None,
+) -> str:
+    """Extract clean training text from plain-text or multi-turn `messages` HF rows."""
+    val = row.get(preferred_col)
+    if val is None:
+        for alt in ("messages", "text", "content", "code", "conversations"):
+            if row.get(alt) is not None:
+                val = row.get(alt)
+                break
+
+    if isinstance(val, list) and val and isinstance(val[0], Mapping):
+        msgs: List[Dict[str, str]] = []
+        for m in val:
+            role = str(m.get("role") or m.get("from") or "user").strip().lower()
+            content = str(m.get("content") or m.get("value") or "").strip()
+            if not content:
+                continue
+            if role in ("human", "user"):
+                role = "user"
+            elif role in ("gpt", "assistant", "model"):
+                role = "assistant"
+            elif role != "system":
+                role = "user"
+            msgs.append({"role": role, "content": content})
+        if not msgs:
+            return ""
+        if tokenizer is not None and hasattr(tokenizer, "apply_chat_template"):
+            try:
+                rendered = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False)
+                if isinstance(rendered, str) and len(rendered.strip()) >= 16:
+                    return rendered
+            except Exception:
+                pass
+        parts = []
+        for m in msgs:
+            tag = "System" if m["role"] == "system" else ("User" if m["role"] == "user" else "Assistant")
+            parts.append(f"{tag}:\n{m['content']}")
+        return "\n\n".join(parts)
+
+    if isinstance(val, str):
+        return val
+
+    # Fallback for problem/solution pairs
+    if row.get("problem") and (row.get("solution") or row.get("answer")):
+        sol = row.get("solution") or row.get("answer")
+        return f"User:\n{row['problem']}\n\nAssistant:\n{sol}"
+
+    return str(val) if val is not None else ""
+
+
 # =============================================================================
 # 3. Real Ungated Streaming HF Dataset Mixer & Held-Out Eval Pack
 # =============================================================================
@@ -467,6 +642,10 @@ class RealHFStreamingMixer:
         "fineweb_edu": ("HuggingFaceFW/fineweb-edu", "sample-10BT", "train", "text"),
         "finemath": ("HuggingFaceTB/finemath", "finemath-4plus", "train", "text"),
         "python_edu": ("HuggingFaceTB/smollm-corpus", "python-edu", "train", "text"),
+        # Ungated high-signal math, competitive Python & multi-turn agentic/coding reasoning traces
+        "openr1_math": ("open-r1/OpenR1-Math-220k", "default", "train", "messages"),
+        "codeforces_py": ("open-r1/codeforces-cots", "solutions_py_decontaminated", "train", "messages"),
+        "smoltalk_agent": ("HuggingFaceTB/smoltalk", "all", "train", "messages"),
         "cosmopedia_fallback": ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", "train", "text"),
     }
 
@@ -478,23 +657,42 @@ class RealHFStreamingMixer:
         doc_cursors: Optional[Dict[str, int]] = None,
         seed: int = 2026,
         min_skip_offset: int = 128,
+        use_reasoning_stream: Optional[bool] = None,
     ) -> None:
         self.tokenizer = tokenizer
         self.seq_len = int(seq_len)
         self.eos_id = int(getattr(tokenizer, "eos_token_id", None) or NANBEIGE_EOS_ID)
         self.rng = np.random.default_rng(seed)
         self.phase_mode = phase_mode
+        regime = resolve_distill_regime(phase_mode, use_reasoning_stream=use_reasoning_stream)
+        self.use_reasoning_stream = bool(regime["use_reasoning_stream"])
 
-        if phase_mode == "stage2a":
+        if self.use_reasoning_stream and regime["phase_mode"] == "cooldown":
+            self.weights = {
+                "openr1_math": 0.35,
+                "codeforces_py": 0.30,
+                "smoltalk_agent": 0.15,
+                "finemath": 0.10,
+                "fineweb_edu": 0.10,
+            }
+        elif self.use_reasoning_stream:
+            self.weights = {
+                "openr1_math": 0.30,
+                "codeforces_py": 0.25,
+                "smoltalk_agent": 0.15,
+                "finemath": 0.15,
+                "fineweb_edu": 0.15,
+            }
+        elif regime["phase_mode"] == "stage2a":
             self.weights = {"fineweb_edu": 0.30, "finemath": 0.45, "python_edu": 0.25}
         else:
             self.weights = {"fineweb_edu": 0.50, "finemath": 0.30, "python_edu": 0.20}
 
-        # Start training strictly past doc index `min_skip_offset` so held-out eval docs [0..64) never leak
-        self.doc_cursors: Dict[str, int] = {
-            k: max(min_skip_offset, int((doc_cursors or {}).get(k, min_skip_offset)))
-            for k in ("fineweb_edu", "finemath", "python_edu")
-        }
+        # Preserve all prior doc_cursors and initialize active streams past held-out eval prefix [0..64)
+        self.doc_cursors: Dict[str, int] = dict(doc_cursors or {})
+        for k in self.weights.keys():
+            base_skip = min_skip_offset if k in ("fineweb_edu", "finemath", "python_edu") else 0
+            self.doc_cursors[k] = max(base_skip, int(self.doc_cursors.get(k, base_skip)))
         self._iters: Dict[str, Optional[Iterator[Dict[str, Any]]]] = {}
         self._buffers: Dict[str, List[int]] = {k: [] for k in self.doc_cursors}
         self._failed_counts: Dict[str, int] = {k: 0 for k in self.doc_cursors}
@@ -525,8 +723,7 @@ class RealHFStreamingMixer:
         try:
             row = next(it)
             self.doc_cursors[name] = self.doc_cursors.get(name, 0) + 1
-            txt = row.get(col) or row.get("content") or row.get("code") or ""
-            return str(txt)
+            return extract_text_from_hf_row(row, preferred_col=col, tokenizer=self.tokenizer)
         except StopIteration:
             # Wrap around cleanly if a smaller corpus ever finishes
             self.doc_cursors[name] = 128
@@ -1625,8 +1822,21 @@ if TORCH_AVAILABLE:
             labels_dev1: "torch.Tensor",
             grad_accum_steps: int,
         ) -> Dict[str, float]:
-            """Memory-safe 256-token chunked exact FP32 KL + CE + OISD + Hidden Cosine backprop."""
+            """Memory-safe 256-token chunked exact FP32 Focal Reverse/Forward KL + CE + OISD + Hidden Cosine."""
             rc = self.run_cfg
+            regime = resolve_distill_regime(
+                phase_mode=rc.phase_mode,
+                reverse_kl_weight=rc.reverse_kl_weight,
+                enable_focal_mining=rc.enable_focal_mining,
+                use_reasoning_stream=rc.use_reasoning_stream,
+                focal_hard_token_frac=rc.focal_hard_token_frac,
+                focal_easy_floor=rc.focal_easy_floor,
+            )
+            rev_w = float(regime["reverse_kl_weight"])
+            focal_on = bool(regime["enable_focal_mining"])
+            hard_frac = float(regime["focal_hard_token_frac"])
+            easy_floor = float(regime["focal_easy_floor"])
+
             seqlen = labels_dev1.shape[1]
             chunk = rc.vocab_chunk_tokens
             lm_w = self._effective_lm_head()
@@ -1637,6 +1847,7 @@ if TORCH_AVAILABLE:
 
             ce_sum = 0.0
             kl_sum = 0.0
+            kl_rev_sum = 0.0
             oisd_sum = 0.0
             t_ce_sum = 0.0
 
@@ -1644,29 +1855,69 @@ if TORCH_AVAILABLE:
                 end = min(seqlen, start + chunk)
                 frac = float(end - start) / float(seqlen)
                 y_c = labels_dev1[:, start:end].reshape(-1)
+                n_tok = int(y_c.shape[0])
 
                 s1_c = F.linear(h1_leaf[:, start:end, :].to(lm_w.dtype), lm_w).float().reshape(-1, self.cfg.vocab_size)
-                s0_c = F.linear(h0_leaf[:, start:end, :].to(lm_w.dtype), lm_w).float().reshape(-1, self.cfg.vocab_size)
                 with torch.no_grad():
                     t1_c = F.linear(t_h1[:, start:end, :].to(self.lm_head_fp16.dtype), self.lm_head_fp16).float().reshape(-1, self.cfg.vocab_size)
                     t_ce = F.cross_entropy(t1_c, y_c)
                     t_ce_sum += float(t_ce.item()) * frac
 
-                ce_loss = F.cross_entropy(s1_c, y_c)
+                ce_tok = F.cross_entropy(s1_c, y_c, reduction="none")
 
-                # Forward Teacher KL distillation (T = 1.5, full 166,144 vocabulary!)
+                # Full 166,144-way Teacher KL (Forward + optional mode-seeking Reverse-KL)
                 t_kl = rc.kl_temperature
+                t2 = t_kl * t_kl
                 log_p_s = F.log_softmax(s1_c / t_kl, dim=-1)
                 with torch.no_grad():
-                    p_t = F.softmax(t1_c / t_kl, dim=-1)
-                kl_loss = F.kl_div(log_p_s, p_t, reduction="batchmean") * (t_kl * t_kl)
+                    log_p_t = F.log_softmax(t1_c / t_kl, dim=-1)
+                    p_t = log_p_t.exp()
+                del t1_c
 
-                # OISD: Loop 1 -> Loop 0 Online Iterative Self-Distillation
+                # Exact per-token Forward KL: sum_v p_t * (log_p_t - log_p_s)
+                kl_fwd_tok = (p_t * (log_p_t - log_p_s)).sum(dim=-1).clamp(min=0.0) * t2
+                del p_t
+
+                if rev_w > 0.0:
+                    # Exact mode-seeking Reverse KL: sum_v p_s * (log_p_s - log_p_t)
+                    p_s = log_p_s.exp()
+                    kl_rev_tok = (p_s * (log_p_s - log_p_t)).sum(dim=-1).clamp(min=0.0) * t2
+                    del p_s
+                    kl_blend_tok = (1.0 - rev_w) * kl_fwd_tok + rev_w * kl_rev_tok
+                else:
+                    kl_rev_tok = None
+                    kl_blend_tok = kl_fwd_tok
+                del log_p_t, log_p_s
+
+                # Focal Top-K% Hard-Token Weighting (mean == 1.0, detached from kl_fwd_tok)
+                if focal_on and n_tok > 1:
+                    with torch.no_grad():
+                        k_hard = max(1, min(n_tok, int(round(n_tok * hard_frac))))
+                        w_tok = torch.full((n_tok,), easy_floor, device=kl_fwd_tok.device, dtype=torch.float32)
+                        if k_hard >= n_tok:
+                            w_tok.fill_(1.0)
+                        else:
+                            top_idx = torch.topk(kl_fwd_tok.detach(), k=k_hard, largest=True, sorted=False).indices
+                            w_tok.scatter_(0, top_idx, 1.0)
+                        w_tok.div_(w_tok.mean().clamp(min=1e-8))
+                    kl_loss = (w_tok * kl_blend_tok).mean()
+                    ce_loss = (w_tok * ce_tok).mean()
+                    kl_rev_val = float((w_tok * kl_rev_tok).mean().item()) if kl_rev_tok is not None else 0.0
+                else:
+                    kl_loss = kl_blend_tok.mean()
+                    ce_loss = ce_tok.mean()
+                    kl_rev_val = float(kl_rev_tok.mean().item()) if kl_rev_tok is not None else 0.0
+
+                # Cache detached Loop-1 target probs, then compute Loop-0 OISD after freeing teacher tensors
                 t_o = rc.oisd_temperature
-                log_p_s0 = F.log_softmax(s0_c / t_o, dim=-1)
                 with torch.no_grad():
                     p_s1 = F.softmax(s1_c.detach() / t_o, dim=-1)
+                del s1_c
+
+                s0_c = F.linear(h0_leaf[:, start:end, :].to(lm_w.dtype), lm_w).float().reshape(-1, self.cfg.vocab_size)
+                log_p_s0 = F.log_softmax(s0_c / t_o, dim=-1)
                 oisd_loss = F.kl_div(log_p_s0, p_s1, reduction="batchmean") * (t_o * t_o)
+                del s0_c, log_p_s0, p_s1
 
                 chunk_loss = (
                     (rc.loss_w_kl * kl_loss + rc.loss_w_ce * ce_loss + rc.loss_w_oisd * oisd_loss)
@@ -1677,8 +1928,9 @@ if TORCH_AVAILABLE:
 
                 ce_sum += float(ce_loss.item()) * frac
                 kl_sum += float(kl_loss.item()) * frac
+                kl_rev_sum += kl_rev_val * frac
                 oisd_sum += float(oisd_loss.item()) * frac
-                del s1_c, s0_c, t1_c, log_p_s, log_p_s0, chunk_loss
+                del chunk_loss
 
             # Multi-loop hidden-state cosine alignment (Loop 0 + Loop 1)
             cos0 = 1.0 - F.cosine_similarity(s_h0.float(), t_h0.float(), dim=-1).mean()
@@ -1702,6 +1954,7 @@ if TORCH_AVAILABLE:
                 "ce": ce_sum,
                 "teacher_ce": t_ce_sum,
                 "kl": kl_sum,
+                "kl_rev": kl_rev_sum,
                 "oisd": oisd_sum,
                 "hid_cos_loss": float(hid_loss.item()),
             }
@@ -2029,12 +2282,22 @@ if TORCH_AVAILABLE:
                 tokenizer = AutoTokenizer.from_pretrained(self.hf_local_dir, use_fast=True)
 
             # 3. Initialize real ungated streaming mixer & held-out disjoint eval pack
+            active_regime = resolve_distill_regime(
+                phase_mode=self.run_cfg.phase_mode,
+                reverse_kl_weight=self.run_cfg.reverse_kl_weight,
+                enable_focal_mining=self.run_cfg.enable_focal_mining,
+                use_reasoning_stream=self.run_cfg.use_reasoning_stream,
+                focal_hard_token_frac=self.run_cfg.focal_hard_token_frac,
+                focal_easy_floor=self.run_cfg.focal_easy_floor,
+            )
+            print(f"[DistillRegime] {json.dumps(active_regime)}")
             mixer = RealHFStreamingMixer(
                 tokenizer=tokenizer,
                 seq_len=self.run_cfg.seq_len,
                 phase_mode=self.run_cfg.phase_mode,
                 doc_cursors=self.doc_cursors,
                 seed=self.run_cfg.seed + self.session_count * 97,
+                use_reasoning_stream=active_regime["use_reasoning_stream"],
             )
             eval_cache = Path(self.run_cfg.hf_cache_dir) / "heldout_eval_pack.npz"
             eval_packs = build_heldout_eval_pack(
@@ -2125,7 +2388,7 @@ if TORCH_AVAILABLE:
                 if rc.phase_mode == "stage2a" and (self.global_step % 4 == 3):
                     train_loops = int(rng_loop.choice([2, 3]))
 
-                acc_metrics = {"loss": 0.0, "ce": 0.0, "teacher_ce": 0.0, "kl": 0.0, "oisd": 0.0, "hid_cos_loss": 0.0}
+                acc_metrics = {"loss": 0.0, "ce": 0.0, "teacher_ce": 0.0, "kl": 0.0, "kl_rev": 0.0, "oisd": 0.0, "hid_cos_loss": 0.0}
                 tokens_this_step = 0
 
                 for _mb in range(rc.grad_accum_steps):
@@ -2201,6 +2464,7 @@ if TORCH_AVAILABLE:
                         "ce": round(acc_metrics["ce"], 4),
                         "t_ce": round(acc_metrics["teacher_ce"], 4),
                         "kl": round(acc_metrics["kl"], 4),
+                        "kl_rev": round(acc_metrics["kl_rev"], 4),
                         "oisd": round(acc_metrics["oisd"], 4),
                         "hid": round(acc_metrics["hid_cos_loss"], 4),
                         "lq": round(cur_lq, 4),
@@ -2212,7 +2476,7 @@ if TORCH_AVAILABLE:
                     self.loss_history.append(rec)
                     print(
                         f"step={rec['step']:5d} | loss={rec['loss']:.4f} (ce={rec['ce']:.3f} vs t_ce={rec['t_ce']:.3f}, "
-                        f"kl={rec['kl']:.3f}, oisd={rec['oisd']:.3f}, hid={rec['hid']:.4f}) | "
+                        f"kl={rec['kl']:.3f}, rkl={rec['kl_rev']:.3f}, oisd={rec['oisd']:.3f}, hid={rec['hid']:.4f}) | "
                         f"lq={rec['lq']:.3f} | lr={rec['lr']:.2e} | {rec['tok_s']:.0f} tok/s | {rec['elapsed_h']:.2f}h"
                     )
 
@@ -2364,6 +2628,32 @@ def run_self_test() -> Dict[str, Any]:
         assert aud.get("status") == "PASS", f"Audit failed: {aud.get('errors')}"
         assert aud.get("v25_tensor_count", 0) > 0
 
+    # 7. Focal Top-20% Hard-Token Masked Reverse-KL & Reasoning Stream Verification
+    reg_graft = resolve_distill_regime("graft")
+    reg_s2a = resolve_distill_regime("stage2a")
+    reg_cool = resolve_distill_regime("cooldown")
+    assert reg_graft["reverse_kl_weight"] == 0.0 and not reg_graft["enable_focal_mining"] and not reg_graft["use_reasoning_stream"]
+    assert abs(reg_s2a["reverse_kl_weight"] - 0.45) < 1e-9 and reg_s2a["enable_focal_mining"] and reg_s2a["use_reasoning_stream"]
+    assert abs(reg_cool["reverse_kl_weight"] - 0.70) < 1e-9 and reg_cool["enable_focal_mining"] and reg_cool["use_reasoning_stream"]
+
+    # Zero-divergence identity check (student == teacher => exact 0.0 KL)
+    t_logits = rng.standard_normal((64, 128)).astype(np.float32) * 2.0
+    id_res = compute_focal_blended_kl_np(t_logits, t_logits, temperature=1.5, reverse_kl_weight=0.45, enable_focal=True)
+    assert id_res["kl_blended"] < 1e-10 and abs(id_res["weights_mean"] - 1.0) < 1e-6
+
+    # Hard-token focus check: inject spike noise into 20% of tokens and verify >=60% weight focus & mode-seeking rev KL
+    s_logits = t_logits.copy()
+    s_logits[:13] += rng.standard_normal((13, 128)).astype(np.float32) * 3.5
+    foc_res = compute_focal_blended_kl_np(s_logits, t_logits, temperature=1.5, reverse_kl_weight=0.45, enable_focal=True, hard_frac=0.20, easy_floor=0.15)
+    assert abs(foc_res["weights_mean"] - 1.0) < 1e-6
+    assert foc_res["hard_weight_share"] >= 0.60, f"Hard token focus too weak: {foc_res}"
+    assert foc_res["kl_blended"] > foc_res["kl_fwd_unweighted"], "Focal weighting must amplify hard-token loss"
+    assert foc_res["kl_rev"] > 0.0
+
+    # Chat message extraction check for OpenR1-Math / CodeForces-CoTs / SmolTalk
+    chat_txt = extract_text_from_hf_row({"messages": [{"role": "user", "content": "Solve x^2=4"}, {"role": "assistant", "content": "x = +-2"}]}, preferred_col="messages")
+    assert "Solve x^2=4" in chat_txt and "x = +-2" in chat_txt
+
     return {
         "status": "PASS",
         "torch_available": TORCH_AVAILABLE,
@@ -2371,6 +2661,14 @@ def run_self_test() -> Dict[str, Any]:
         "lambda_q_check": {"step0": lq0, "mid": lq_mid, "end": lq_end},
         "window_coverage_layers": len(seen_layers),
         "int8_cache_rel_err": round(rel_err, 6),
+        "focal_reverse_kl_check": {
+            "weights_mean": round(foc_res["weights_mean"], 6),
+            "hard_weight_share": round(foc_res["hard_weight_share"], 4),
+            "kl_blended": round(foc_res["kl_blended"], 4),
+            "kl_rev": round(foc_res["kl_rev"], 4),
+            "stage2a_rev_w": reg_s2a["reverse_kl_weight"],
+            "cooldown_rev_w": reg_cool["reverse_kl_weight"],
+        },
         "pfrt_smoke_v25_tensors": int(exp_info["v25_tensor_count"]),
         "pfrt_smoke_audit_passed": aud.get("status") == "PASS",
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -2391,6 +2689,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--seq-len", type=int, default=1024)
     parser.add_argument("--grad-accum-steps", type=int, default=8)
     parser.add_argument("--max-steps", type=int, default=0)
+    parser.add_argument("--reverse-kl-weight", type=float, default=-1.0, help="-1=auto by phase_mode (0.0 graft, 0.45 stage2a, 0.70 cooldown)")
+    parser.add_argument("--focal-hard-frac", type=float, default=0.20, help="Top-K fraction of hard tokens for focal distillation")
+    parser.add_argument("--focal-easy-floor", type=float, default=0.15, help="Non-zero floor weight for bottom tokens")
+    parser.add_argument("--enable-focal", action="store_true", help="Force-enable focal hard-token mining in any phase")
+    parser.add_argument("--use-reasoning-stream", action="store_true", help="Force-enable ungated OpenR1-Math/CodeForces/SmolTalk stream")
     parser.add_argument("--no-atlas", action="store_true")
     parser.add_argument("--no-export", action="store_true")
     parser.add_argument("--seed", type=int, default=2026)
@@ -2416,6 +2719,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seq_len=args.seq_len,
         grad_accum_steps=args.grad_accum_steps,
         max_steps_override=args.max_steps,
+        reverse_kl_weight=args.reverse_kl_weight,
+        focal_hard_token_frac=args.focal_hard_frac,
+        focal_easy_floor=args.focal_easy_floor,
+        enable_focal_mining=True if args.enable_focal else None,
+        use_reasoning_stream=True if args.use_reasoning_stream else None,
         compile_atlas_mid_4b=not args.no_atlas,
         export_final_pfrt=not args.no_export,
         seed=args.seed,
@@ -2433,6 +2741,10 @@ __all__ = [
     "compute_lambda_q_schedule",
     "compute_wsd_lr",
     "compute_active_window_indices",
+    "resolve_distill_regime",
+    "compute_focal_token_weights_np",
+    "compute_focal_blended_kl_np",
+    "extract_text_from_hf_row",
     "discover_resume_checkpoint",
     "RealHFStreamingMixer",
     "build_heldout_eval_pack",
