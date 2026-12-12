@@ -2555,6 +2555,87 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         )
     )
 
+
+    # ------------------------------------------------------------------
+    # 6L. Streaming Multi-Million `.tfat-v2` Bulk Atlas Compiler
+    # ------------------------------------------------------------------
+    rc_ab, abj, err_ab, ms_ab = _run_py_selftest(PYTHON_DIR / "apex" / "atlas_bulk_builder.py")
+    ab_ok = (
+        rc_ab == 0
+        and bool(abj.get("passed", False))
+        and int(abj.get("n_shards", 0)) >= 2
+        and int(abj.get("exact_min_hamming", 99)) == 0
+        and abj.get("gate_in") == "AnswerGrounded"
+        and abj.get("gate_ood") == "AbstainUncertain"
+    )
+    checks.append(
+        CheckResult(
+            name="streaming_bulk_tfat_atlas_builder",
+            passed=ab_ok,
+            detail=(
+                f"rc={rc_ab}, shards={abj.get('n_shards')}, slots={abj.get('total_slots')}, "
+                f"rate={abj.get('facts_per_sec')} facts/s, scale={abj.get('max_hamming_scale')}, "
+                f"gate_in={abj.get('gate_in')}, gate_ood={abj.get('gate_ood')}, elapsed={ms_ab:.0f}ms"
+                + (f" err={err_ab[:100]}" if rc_ab != 0 else "")
+            ),
+            metrics={"bulk_atlas_facts_per_sec": abj.get("facts_per_sec")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6M. Stage 2 Compact Verifiable Frontier Trajectory Curator (Anti-Slop)
+    # ------------------------------------------------------------------
+    rc_fc, fcj, err_fc, ms_fc = _run_py_selftest(PYTHON_DIR / "apex" / "frontier_trace_curator.py")
+    fc_stats = fcj.get("stats", {}) if isinstance(fcj, dict) else {}
+    fc_ok = (
+        rc_fc == 0
+        and bool(fcj.get("passed", False))
+        and float(fc_stats.get("verify_rate", 0.0)) >= 0.95
+        and len(fc_stats.get("pillar_counts", {})) == 5
+        and float(fcj.get("compactor_ratio", 1.0)) < 0.45
+    )
+    checks.append(
+        CheckResult(
+            name="stage2_frontier_trace_curator_antislop",
+            passed=fc_ok,
+            detail=(
+                f"rc={rc_fc}, kept={fc_stats.get('verified_kept')}, rate={fc_stats.get('verify_rate')}, "
+                f"pillars={len(fc_stats.get('pillar_counts', {}))}, compactor_ratio={fcj.get('compactor_ratio')}, "
+                f"elapsed={ms_fc:.0f}ms"
+                + (f" err={err_fc[:100]}" if rc_fc != 0 else "")
+            ),
+            metrics={"stage2_verify_rate": fc_stats.get("verify_rate")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6N. Stage 7 Continuous Autonomous WSP Marathon Engine (Quad-Gate Anti-Slop)
+    # ------------------------------------------------------------------
+    rc_s7, s7j, err_s7, ms_s7 = _run_py_selftest(PYTHON_DIR / "apex" / "stage7_wsp_marathon.py")
+    s7_ok = (
+        rc_s7 == 0
+        and bool(s7j.get("passed", False))
+        and bool(s7j.get("triage_planted_recovered", False))
+        and bool(s7j.get("ternary_pure_trits", False))
+        and bool(s7j.get("hourly_resume_verified", False))
+        and s7j.get("gate_overfit_reason") == "blind_val_overfit_rejected"
+        and "slop" in str(s7j.get("gate_slop_reason", ""))
+    )
+    checks.append(
+        CheckResult(
+            name="stage7_wsp_marathon_anti_benchmax_quadgate",
+            passed=s7_ok,
+            detail=(
+                f"rc={rc_s7}, triage={s7j.get('triage_planted_recovered')}, "
+                f"pto_res={s7j.get('pto_ortho_residual')}, accept_z={s7j.get('gate_accept_z')}, "
+                f"overfit={s7j.get('gate_overfit_reason')}, slop={s7j.get('gate_slop_reason')}, "
+                f"hourly_resume={s7j.get('hourly_resume_verified')}, elapsed={ms_s7:.0f}ms"
+                + (f" err={err_s7[:100]}" if rc_s7 != 0 else "")
+            ),
+            metrics={"stage7_accept_z": s7j.get("gate_accept_z")},
+        )
+    )
+
     return GateResult(
         gate_id=6,
         title="Full v2.5 + Stage 4/5/6 + TRC Pod Trainer + Demo + Rust Parity Gate",
