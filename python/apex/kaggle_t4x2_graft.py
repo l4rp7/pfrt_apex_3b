@@ -209,6 +209,13 @@ class T4x2GraftConfig:
     focal_easy_floor: float = 0.15
     enable_focal_mining: Optional[bool] = None
     use_reasoning_stream: Optional[bool] = None
+    # Drift-Priority Active Layer Window Scheduler (auto ON in stage2a/cooldown, OFF in graft)
+    enable_drift_priority: Optional[bool] = None
+    drift_priority_tau: float = 1.5
+    drift_starvation_period: int = 4
+    # 60-Second Mid-Training Residual-Targeted DTR-1% Refresh (auto ON once at stage2a resume)
+    dtr_refresh_on_resume: Optional[bool] = None
+    dtr_refresh_calib_seqs: int = 32
 
     # Evaluation & Logging
     log_every_steps: int = 5
@@ -463,8 +470,10 @@ def resolve_distill_regime(
     use_reasoning_stream: Optional[bool] = None,
     focal_hard_token_frac: float = 0.20,
     focal_easy_floor: float = 0.15,
+    enable_drift_priority: Optional[bool] = None,
+    dtr_refresh_on_resume: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """Resolve phase-aware distillation regime (100% backwards-compatible for `graft`)."""
+    """Resolve phase-aware distillation, scheduling & DTR refresh regime (100% graft-compatible)."""
     mode = phase_mode.strip().lower()
     if reverse_kl_weight < 0.0:
         if mode == "stage2a":
@@ -478,6 +487,8 @@ def resolve_distill_regime(
 
     focal_on = (mode in ("stage2a", "cooldown")) if enable_focal_mining is None else bool(enable_focal_mining)
     reasoning_on = (mode in ("stage2a", "cooldown")) if use_reasoning_stream is None else bool(use_reasoning_stream)
+    drift_on = (mode in ("stage2a", "cooldown")) if enable_drift_priority is None else bool(enable_drift_priority)
+    dtr_ref_on = (mode == "stage2a") if dtr_refresh_on_resume is None else bool(dtr_refresh_on_resume)
     hard_frac = float(min(1.0, max(0.01, focal_hard_token_frac)))
     easy_floor = float(min(1.0, max(0.0, focal_easy_floor)))
     return {
@@ -485,8 +496,127 @@ def resolve_distill_regime(
         "reverse_kl_weight": rev_w,
         "enable_focal_mining": focal_on,
         "use_reasoning_stream": reasoning_on,
+        "enable_drift_priority": drift_on,
+        "dtr_refresh_on_resume": dtr_ref_on,
         "focal_hard_token_frac": hard_frac,
         "focal_easy_floor": easy_floor,
+    }
+
+
+def compute_drift_priority_window_indices(
+    num_layers: int,
+    split_layer: int,
+    active_per_gpu: int,
+    window_cursor: int,
+    layer_drift: Optional[Sequence[float]] = None,
+    layer_visits: Optional[Sequence[int]] = None,
+    prev_active: Optional[Sequence[int]] = None,
+    priority_tau: float = 1.5,
+    starvation_period: int = 4,
+) -> Tuple[List[int], List[int]]:
+    """Deterministic starvation-free Drift-Priority active-layer window scheduler for 2 x T4.
+
+    Allocates ~2x more active FP32 steps to layers exhibiting the largest Student-vs-Teacher
+    looped hidden cosine drift while guaranteeing zero starvation via periodic coverage sweeps
+    and visit-lag protection.
+    """
+    if layer_drift is None or len(layer_drift) != num_layers:
+        return compute_active_window_indices(num_layers, split_layer, active_per_gpu, window_cursor)
+
+    drift_arr = np.maximum(np.asarray(layer_drift, dtype=np.float64), 1e-6)
+    if float(np.max(drift_arr) - np.min(drift_arr)) < 1e-9:
+        return compute_active_window_indices(num_layers, split_layer, active_per_gpu, window_cursor)
+
+    visits = (
+        np.asarray(layer_visits, dtype=np.int64)
+        if (layer_visits is not None and len(layer_visits) == num_layers)
+        else np.zeros((num_layers,), dtype=np.int64)
+    )
+    prev_set = set(int(x) for x in (prev_active or ()))
+    period = max(2, int(starvation_period))
+
+    def _pick_pool(pool: List[int], k: int) -> List[int]:
+        if k >= len(pool):
+            return list(pool)
+        pool_visits = np.array([visits[i] for i in pool], dtype=np.int64)
+        min_v = int(np.min(pool_visits))
+
+        if (window_cursor % period) == 0:
+            ranked = sorted(pool, key=lambda idx: (int(visits[idx]), -float(drift_arr[idx]), idx))
+            return sorted(ranked[:k])
+
+        scored: List[Tuple[float, int]] = []
+        pool_drifts = np.array([drift_arr[i] for i in pool], dtype=np.float64)
+        d_scale = max(float(np.mean(pool_drifts)), 1e-8)
+        max_v = int(np.max(pool_visits))
+        for idx in pool:
+            # Smoothly bound normalized drift in [0.5, 2.5] so steep spikes focus ~2x-3.5x without starving cold layers
+            d_norm = float(np.clip(float(drift_arr[idx]) / d_scale, 0.5, 2.5))
+            v_excess = max(0, int(visits[idx]) - min_v)
+            lag_boost = 4.0 if (int(visits[idx]) == min_v and (max_v - min_v) >= 3) else 1.0
+            recency = 0.60 if idx in prev_set else 1.0
+            score = (d_norm ** float(priority_tau)) * lag_boost * recency / (1.0 + 0.65 * float(v_excess))
+            scored.append((score, idx))
+        scored.sort(key=lambda t: (-t[0], t[1]))
+        return sorted([idx for _sc, idx in scored[:k]])
+
+    g0_pool = list(range(0, split_layer))
+    g1_pool = list(range(split_layer, num_layers))
+    return _pick_pool(g0_pool, active_per_gpu), _pick_pool(g1_pool, active_per_gpu)
+
+
+def select_dtr_residual_salient_cols_np(
+    w_fp32: np.ndarray,
+    hessian_diag: np.ndarray,
+    n_sal: int,
+    prev_cols: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Select optimal post-graft DTR-1% salient columns using exact primary-ternary residual Hessian energy.
+
+    Computes `salience_j = H_j * ||W[:, j] - Q1(W)[:, j]||_2^2` (exact 2nd-order residual loss per column),
+    enforcing monotonic non-regression against `prev_cols` when provided.
+    """
+    w = np.asarray(w_fp32, dtype=np.float32)
+    h_diag = np.maximum(np.asarray(hessian_diag, dtype=np.float32).reshape(-1), np.float32(1e-8))
+    in_f = int(w.shape[1])
+    k = max(1, min(in_f, int(n_sal)))
+
+    s1 = np.maximum(np.mean(np.abs(w), axis=1, keepdims=True), np.float32(1e-8))
+    q1 = np.clip(np.round(w / s1), -1.0, 1.0)
+    res_full = w - (q1 * s1)
+
+    col_res_energy = np.sum(res_full * res_full, axis=0, dtype=np.float64)
+    salience = h_diag.astype(np.float64) * np.maximum(col_res_energy, 1e-12)
+    cand_cols = np.sort(np.argpartition(salience, -k)[-k:]).astype(np.int64)
+
+    total_elems = float(w.size)
+    base_weighted_sum = float(np.sum(h_diag.astype(np.float64) * col_res_energy))
+    mse_base = base_weighted_sum / max(total_elems, 1.0)
+
+    def _dtr_hess_mse(cols_idx: np.ndarray) -> float:
+        res_sal = res_full[:, cols_idx]
+        s2 = np.maximum(np.mean(np.abs(res_sal), axis=1, keepdims=True), np.float32(1e-8))
+        q2 = np.clip(np.round(res_sal / s2), -1.0, 1.0)
+        rem_sal = res_sal - (q2 * s2)
+        h_sal = h_diag[cols_idx].astype(np.float64)
+        old_sal_sum = float(np.sum(h_sal * col_res_energy[cols_idx]))
+        new_sal_sum = float(np.sum(h_sal * np.sum(rem_sal * rem_sal, axis=0, dtype=np.float64)))
+        return max(0.0, (base_weighted_sum - old_sal_sum + new_sal_sum) / max(total_elems, 1.0))
+    mse_new = _dtr_hess_mse(cand_cols)
+    mse_prev = _dtr_hess_mse(np.asarray(prev_cols, dtype=np.int64)) if (prev_cols is not None and len(prev_cols) > 0) else mse_base
+
+    accepted = (mse_new <= mse_prev + 1e-12)
+    chosen_cols = cand_cols if accepted else np.asarray(prev_cols, dtype=np.int64)
+    mse_final = mse_new if accepted else mse_prev
+    gain_pct = 100.0 * (1.0 - mse_final / max(mse_prev, 1e-12)) if prev_cols is not None else 100.0 * (1.0 - mse_final / max(mse_base, 1e-12))
+    return {
+        "cols": chosen_cols,
+        "accepted": bool(accepted),
+        "mse_base": mse_base,
+        "mse_prev": mse_prev,
+        "mse_new": mse_new,
+        "mse_final": mse_final,
+        "relative_mse_gain_pct": float(gain_pct),
     }
 
 
@@ -1163,6 +1293,7 @@ if TORCH_AVAILABLE:
             loop_idx: int,
             lambda_q: float,
             ste_clip: float,
+            collect_hess: Optional[Dict[str, "torch.Tensor"]] = None,
         ) -> "torch.Tensor":
             bsz, seqlen, _ = h.shape
             lp_idx = min(loop_idx, self.lp_dst_attn_gain.shape[0] - 1)
@@ -1170,6 +1301,10 @@ if TORCH_AVAILABLE:
             mlp_gain = self.lp_dst_mlp_gain[lp_idx].to(h.dtype)
 
             h_norm = _rms_norm_pt(h, self.input_layernorm, self.eps)
+            if collect_hess is not None:
+                key = f"layers.{self.layer_idx}.attn_in"
+                val = h_norm.detach().float().pow(2).mean(dim=(0, 1))
+                collect_hess[key] = collect_hess.get(key, torch.zeros_like(val)) + val
             q = self._linear(h_norm, "self_attn.q_proj", lambda_q, ste_clip).view(
                 bsz, seqlen, self.n_heads, self.head_dim
             ).transpose(1, 2)
@@ -1188,12 +1323,24 @@ if TORCH_AVAILABLE:
 
             attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
             attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seqlen, self.n_heads * self.head_dim)
+            if collect_hess is not None:
+                key = f"layers.{self.layer_idx}.o_proj_in"
+                val = attn_out.detach().float().pow(2).mean(dim=(0, 1))
+                collect_hess[key] = collect_hess.get(key, torch.zeros_like(val)) + val
             h = h + self._linear(attn_out, "self_attn.o_proj", lambda_q, ste_clip) * attn_gain
 
             h_mlp_in = _rms_norm_pt(h, self.post_attention_layernorm, self.eps)
+            if collect_hess is not None:
+                key = f"layers.{self.layer_idx}.mlp_in"
+                val = h_mlp_in.detach().float().pow(2).mean(dim=(0, 1))
+                collect_hess[key] = collect_hess.get(key, torch.zeros_like(val)) + val
             gate = self._linear(h_mlp_in, "mlp.gate_proj", lambda_q, ste_clip)
             up = self._linear(h_mlp_in, "mlp.up_proj", lambda_q, ste_clip)
             mlp_mid = F.silu(gate) * up
+            if collect_hess is not None:
+                key = f"layers.{self.layer_idx}.down_proj_in"
+                val = mlp_mid.detach().float().pow(2).mean(dim=(0, 1))
+                collect_hess[key] = collect_hess.get(key, torch.zeros_like(val)) + val
             h = h + self._linear(mlp_mid, "mlp.down_proj", lambda_q, ste_clip) * mlp_gain
             return h
 
@@ -1382,6 +1529,10 @@ if TORCH_AVAILABLE:
             self.cooldown_step = 0
             self.session_count = run_cfg.session_index
             self.dtr_calibrated = False
+            self.dtr_refresh_count = 0
+            self.layer_drift_ema: List[float] = [0.0] * model_cfg.num_hidden_layers
+            self.layer_visit_counts: List[int] = [0] * model_cfg.num_hidden_layers
+            self.prev_active_layers: List[int] = []
             self.teacher_val_ppl: Optional[float] = None
             self.best_val_ppl: float = float("inf")
             self.loss_history: List[Dict[str, Any]] = []
@@ -1522,6 +1673,11 @@ if TORCH_AVAILABLE:
                 self.cooldown_step = int(meta.get("cooldown_step", 0))
                 self.session_count = int(meta.get("session_count", 0)) + 1
                 self.dtr_calibrated = bool(meta.get("dtr_calibrated", False))
+                self.dtr_refresh_count = int(meta.get("dtr_refresh_count", 0))
+                if isinstance(meta.get("layer_drift_ema"), list) and len(meta["layer_drift_ema"]) == self.cfg.num_hidden_layers:
+                    self.layer_drift_ema = [float(x) for x in meta["layer_drift_ema"]]
+                if isinstance(meta.get("layer_visit_counts"), list) and len(meta["layer_visit_counts"]) == self.cfg.num_hidden_layers:
+                    self.layer_visit_counts = [int(x) for x in meta["layer_visit_counts"]]
                 self.teacher_val_ppl = meta.get("teacher_val_ppl", None)
                 self.best_val_ppl = float(meta.get("best_val_ppl", float("inf")))
                 self.loss_history = list(meta.get("loss_history", []))[-200:]
@@ -1694,9 +1850,154 @@ if TORCH_AVAILABLE:
                 "sample_dtr_mse_reduction_pct": round(avg_dtr_red, 2),
             }
 
+        @torch.no_grad()
+        def refresh_dtr_salient_columns_gpu(self, mixer: RealHFStreamingMixer, lambda_q: float = 1.0) -> Dict[str, Any]:
+            """60-second mid-training residual-targeted DTR-1% salient column refresh using live post-graft Student Hessians."""
+            t0 = time.perf_counter()
+            n_seqs = max(4, int(self.run_cfg.dtr_refresh_calib_seqs))
+            print(
+                f"[DTR-Refresh] Running 60s post-graft Student Hessian re-calibration on {n_seqs} sequences "
+                f"({n_seqs * self.run_cfg.seq_len:,} tokens, lambda_q={lambda_q:.3f})..."
+            )
+            hess_0: Dict[str, "torch.Tensor"] = {}
+            hess_1: Dict[str, "torch.Tensor"] = {}
+            ste_clip = self.run_cfg.winq_ste_clip
+
+            for _ in range(n_seqs):
+                seq_np, _src = mixer.next_packed_sequence()
+                inp0 = torch.as_tensor(seq_np[:-1][None, :], dtype=torch.long, device=self.dev0)
+                h = F.embedding(inp0, self.embed_tokens_fp16)
+                h_anchor = None
+                for loop in range(2):
+                    for i in range(self.split_layer):
+                        h = self.student_layers[i](h, self.cos0, self.sin0, loop, lambda_q, ste_clip, collect_hess=hess_0)
+                    h = h.to(self.dev1, non_blocking=True)
+                    for i in range(self.split_layer, self.cfg.num_hidden_layers):
+                        h = self.student_layers[i](h, self.cos1, self.sin1, loop, lambda_q, ste_clip, collect_hess=hess_1)
+                    h = _rms_norm_pt(h, self.student_final_norm, NANBEIGE_RMS_EPS)
+                    if loop == 0:
+                        h_anchor = h
+                        h = h.to(self.dev0, non_blocking=True)
+                    elif h_anchor is not None:
+                        beta = torch.sigmoid(self.infiloop_beta_logit).to(h.dtype) * 0.25
+                        rlt_a = torch.tanh(self.rlt_chord_alpha).to(h.dtype) * 0.10
+                        h = (1.0 - beta) * h + beta * h_anchor + rlt_a * (h - h_anchor)
+
+            dual_hess: Dict[str, np.ndarray] = {}
+            for k, v in hess_0.items():
+                dual_hess[k] = (v.cpu().numpy() / float(max(1, 2 * n_seqs))).astype(np.float32)
+            for k, v in hess_1.items():
+                dual_hess[k] = (v.cpu().numpy() / float(max(1, 2 * n_seqs))).astype(np.float32)
+
+            def _hkey(li: int, pname: str) -> str:
+                if pname in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"):
+                    return f"layers.{li}.attn_in"
+                if pname == "self_attn.o_proj":
+                    return f"layers.{li}.o_proj_in"
+                if pname in ("mlp.gate_proj", "mlp.up_proj"):
+                    return f"layers.{li}.mlp_in"
+                return f"layers.{li}.down_proj_in"
+
+            accepted_n = 0
+            total_n = 0
+            gains_pct: List[float] = []
+            for i in range(self.cfg.num_hidden_layers):
+                s_layer = self.student_layers[i]
+                for p in LINEAR_PROJS:
+                    total_n += 1
+                    w_np = self.cpu_masters_fp16[f"layers.{i}.{p}.weight"].numpy().astype(np.float32)
+                    n_sal = self.cfg.dtr_salient_cols_for_dim(w_np.shape[1], align_cols=32)
+                    prev_t = s_layer.dtr_cols.get(p)
+                    prev_np = prev_t.cpu().numpy().astype(np.int64) if prev_t is not None else None
+                    res = select_dtr_residual_salient_cols_np(
+                        w_fp32=w_np,
+                        hessian_diag=dual_hess[_hkey(i, p)],
+                        n_sal=n_sal,
+                        prev_cols=prev_np,
+                    )
+                    if res["accepted"]:
+                        s_layer.set_dtr_cols(p, res["cols"])
+                        accepted_n += 1
+                        gains_pct.append(res["relative_mse_gain_pct"])
+
+            for s in self.student_layers:
+                if not s.is_active:
+                    s.refresh_inactive_from_cpu(self.cpu_masters_fp16, lambda_q=lambda_q)
+
+            self.dtr_refresh_count += 1
+            elapsed = time.perf_counter() - t0
+            mean_gain = float(np.mean(gains_pct)) if gains_pct else 0.0
+            print(
+                f"[DTR-Refresh] Complete in {elapsed:.1f}s | updated {accepted_n}/{total_n} projections "
+                f"(mean post-graft Hessian-MSE cut={mean_gain:.2f}% over Step-0 DTR cols)"
+            )
+            return {
+                "skipped": False,
+                "elapsed_s": round(elapsed, 2),
+                "calib_seqs": n_seqs,
+                "updated_projections": accepted_n,
+                "total_projections": total_n,
+                "mean_relative_mse_gain_pct": round(mean_gain, 3),
+                "refresh_count": self.dtr_refresh_count,
+            }
+
+        @torch.no_grad()
+        def measure_layer_drift_scores(
+            self,
+            probe_seqs: Sequence[np.ndarray],
+            lambda_q: float,
+        ) -> List[float]:
+            """Measure per-layer Student-vs-Teacher 2-loop hidden cosine drift across a few held-out sequences."""
+            if not probe_seqs:
+                return list(self.layer_drift_ema)
+            n_layers = self.cfg.num_hidden_layers
+            drift_acc = np.zeros((n_layers,), dtype=np.float64)
+            ste_clip = self.run_cfg.winq_ste_clip
+
+            for seq_np in probe_seqs:
+                inp0 = torch.as_tensor(seq_np[:-1][None, :], dtype=torch.long, device=self.dev0)
+                ht = F.embedding(inp0, self.embed_tokens_fp16)
+                hs = ht.clone()
+                hs_anchor = None
+                for loop in range(2):
+                    for i in range(self.split_layer):
+                        ht = self.teacher_layers[i](ht, self.cos0, self.sin0)
+                        hs = self.student_layers[i](hs, self.cos0, self.sin0, loop, lambda_q, ste_clip)
+                        d_cos = 1.0 - float(F.cosine_similarity(hs.float(), ht.float(), dim=-1).mean().item())
+                        drift_acc[i] += max(0.0, d_cos)
+                    ht = ht.to(self.dev1, non_blocking=True)
+                    hs = hs.to(self.dev1, non_blocking=True)
+                    for i in range(self.split_layer, n_layers):
+                        ht = self.teacher_layers[i](ht, self.cos1, self.sin1)
+                        hs = self.student_layers[i](hs, self.cos1, self.sin1, loop, lambda_q, ste_clip)
+                        d_cos = 1.0 - float(F.cosine_similarity(hs.float(), ht.float(), dim=-1).mean().item())
+                        drift_acc[i] += max(0.0, d_cos)
+                    ht = _rms_norm_pt(ht, self.teacher_final_norm_fp16, NANBEIGE_RMS_EPS)
+                    hs = _rms_norm_pt(hs, self.student_final_norm, NANBEIGE_RMS_EPS)
+                    if loop == 0:
+                        hs_anchor = hs
+                        ht = ht.to(self.dev0, non_blocking=True)
+                        hs = hs.to(self.dev0, non_blocking=True)
+                    elif hs_anchor is not None:
+                        beta = torch.sigmoid(self.infiloop_beta_logit).to(hs.dtype) * 0.25
+                        rlt_a = torch.tanh(self.rlt_chord_alpha).to(hs.dtype) * 0.10
+                        hs = (1.0 - beta) * hs + beta * hs_anchor + rlt_a * (hs - hs_anchor)
+
+            drift_mean = (drift_acc / float(max(1, 2 * len(probe_seqs)))).tolist()
+            has_prev = any(x > 0.0 for x in self.layer_drift_ema)
+            if has_prev:
+                self.layer_drift_ema = [0.70 * old + 0.30 * new for old, new in zip(self.layer_drift_ema, drift_mean)]
+            else:
+                self.layer_drift_ema = [float(x) for x in drift_mean]
+            top3 = sorted(range(n_layers), key=lambda idx: -self.layer_drift_ema[idx])[:3]
+            print(
+                "[LayerDrift] Top-3 highest-drift layers: "
+                + ", ".join(f"L{idx}={self.layer_drift_ema[idx]:.4f}" for idx in top3)
+            )
+            return list(self.layer_drift_ema)
+
         def activate_window(self, window_cursor: int, lambda_q: float) -> Tuple[List[int], List[int]]:
             """Rotate active 6-layer FP32 training window across cuda:0 (3) and cuda:1 (3)."""
-            # Deactivate currently active layers back to CPU FP16 masters + GPU INT8 cache
             for s in self.student_layers:
                 if s.is_active:
                     s.deactivate_to_cpu_masters(self.cpu_masters_fp16, lambda_q=lambda_q)
@@ -1705,14 +2006,40 @@ if TORCH_AVAILABLE:
             gc.collect()
             torch.cuda.empty_cache()
 
-            w0, w1 = compute_active_window_indices(
-                self.cfg.num_hidden_layers, self.split_layer, self.run_cfg.active_layers_per_gpu, window_cursor
+            regime = resolve_distill_regime(
+                phase_mode=self.run_cfg.phase_mode,
+                reverse_kl_weight=self.run_cfg.reverse_kl_weight,
+                enable_focal_mining=self.run_cfg.enable_focal_mining,
+                use_reasoning_stream=self.run_cfg.use_reasoning_stream,
+                enable_drift_priority=self.run_cfg.enable_drift_priority,
+                dtr_refresh_on_resume=self.run_cfg.dtr_refresh_on_resume,
             )
+            if regime["enable_drift_priority"] and any(x > 0.0 for x in self.layer_drift_ema):
+                w0, w1 = compute_drift_priority_window_indices(
+                    num_layers=self.cfg.num_hidden_layers,
+                    split_layer=self.split_layer,
+                    active_per_gpu=self.run_cfg.active_layers_per_gpu,
+                    window_cursor=window_cursor,
+                    layer_drift=self.layer_drift_ema,
+                    layer_visits=self.layer_visit_counts,
+                    prev_active=self.prev_active_layers,
+                    priority_tau=self.run_cfg.drift_priority_tau,
+                    starvation_period=self.run_cfg.drift_starvation_period,
+                )
+                sched_tag = "DRIFT-PRIORITY"
+            else:
+                w0, w1 = compute_active_window_indices(
+                    self.cfg.num_hidden_layers, self.split_layer, self.run_cfg.active_layers_per_gpu, window_cursor
+                )
+                sched_tag = "ROUND-ROBIN"
+
             for idx in w0 + w1:
                 self.student_layers[idx].activate_from_cpu_masters(self.cpu_masters_fp16)
+                self.layer_visit_counts[idx] += 1
 
+            self.prev_active_layers = list(w0) + list(w1)
             self.window_cursor = window_cursor
-            print(f"[Window #{window_cursor}] Active layers: cuda:0={w0} | cuda:1={w1} | lambda_q={lambda_q:.4f}")
+            print(f"[Window #{window_cursor} | {sched_tag}] Active layers: cuda:0={w0} | cuda:1={w1} | lambda_q={lambda_q:.4f}")
             return w0, w1
 
         def _active_backbone_params(self) -> List["nn.Parameter"]:
@@ -2027,6 +2354,18 @@ if TORCH_AVAILABLE:
                 "elapsed_s": round(time.perf_counter() - t0, 1),
                 "domains": domain_metrics,
             }
+            regime = resolve_distill_regime(
+                phase_mode=self.run_cfg.phase_mode,
+                enable_drift_priority=self.run_cfg.enable_drift_priority,
+            )
+            if regime["enable_drift_priority"]:
+                probes = [seqs[0] for seqs in eval_packs.values() if seqs][:3]
+                if probes:
+                    self.measure_layer_drift_scores(probes, lambda_q=lambda_q)
+                    res["top3_drift_layers"] = sorted(
+                        range(self.cfg.num_hidden_layers), key=lambda idx: -self.layer_drift_ema[idx]
+                    )[:3]
+
             self.eval_history.append(res)
             print(
                 f"[Eval @ step {self.global_step}] student_ppl={res['student_val_ppl']:.3f} | "
@@ -2098,6 +2437,9 @@ if TORCH_AVAILABLE:
                 "cooldown_step": self.cooldown_step,
                 "lambda_q": round(compute_lambda_q_schedule(self.global_step, self.run_cfg.lambda_q_ramp_steps), 5),
                 "dtr_calibrated": self.dtr_calibrated,
+                "dtr_refresh_count": self.dtr_refresh_count,
+                "layer_drift_ema": [round(float(x), 6) for x in self.layer_drift_ema],
+                "layer_visit_counts": [int(x) for x in self.layer_visit_counts],
                 "teacher_val_ppl": self.teacher_val_ppl,
                 "best_val_ppl": None if math.isinf(self.best_val_ppl) else round(self.best_val_ppl, 4),
                 "doc_cursors": self.doc_cursors,
@@ -2289,6 +2631,8 @@ if TORCH_AVAILABLE:
                 use_reasoning_stream=self.run_cfg.use_reasoning_stream,
                 focal_hard_token_frac=self.run_cfg.focal_hard_token_frac,
                 focal_easy_floor=self.run_cfg.focal_easy_floor,
+                enable_drift_priority=self.run_cfg.enable_drift_priority,
+                dtr_refresh_on_resume=self.run_cfg.dtr_refresh_on_resume,
             )
             print(f"[DistillRegime] {json.dumps(active_regime)}")
             mixer = RealHFStreamingMixer(
@@ -2310,6 +2654,23 @@ if TORCH_AVAILABLE:
 
             # 4. Stage 0 GPU Calibration (skipped automatically on Session 2+)
             stage0_info = self.run_gpu_stage0_calibration(mixer)
+
+            # 4B. 60-Second Mid-Training Residual-Targeted DTR-1% Refresh (auto ON once at Account-2 stage2a resume!)
+            dtr_refresh_info: Dict[str, Any] = {"skipped": True}
+            cur_lq_start = compute_lambda_q_schedule(self.global_step, self.run_cfg.lambda_q_ramp_steps)
+            if (
+                active_regime["dtr_refresh_on_resume"]
+                and self.dtr_calibrated
+                and self.global_step >= 500
+                and self.dtr_refresh_count == 0
+            ):
+                dtr_refresh_info = self.refresh_dtr_salient_columns_gpu(mixer, lambda_q=cur_lq_start)
+
+            # 4C. Seed per-layer drift EMA before first window if drift-priority is active and EMA is empty
+            if active_regime["enable_drift_priority"] and not any(x > 0.0 for x in self.layer_drift_ema):
+                probes = [seqs[0] for seqs in eval_packs.values() if seqs][:3]
+                if probes:
+                    self.measure_layer_drift_scores(probes, lambda_q=cur_lq_start)
 
             # 5. Compile .tfat-v2 mid_4b Split-RaBitQ Atlas once (skipped if already exists)
             atlas_dir = out_dir / "atlas_mid_4b"
@@ -2523,6 +2884,7 @@ if TORCH_AVAILABLE:
                 "cumulative_gpu_hours": round(self.cumulative_gpu_hours + session_elapsed_s / 3600.0, 4),
                 "final_lambda_q": round(final_lq, 5),
                 "stage0": stage0_info,
+                "dtr_refresh": dtr_refresh_info,
                 "final_eval": final_eval,
                 "pfrt_v25_sha256": pfrt_sha,
                 "pfrt_v25_bytes": pfrt_res.get("export", {}).get("file_bytes", 0),
@@ -2654,6 +3016,51 @@ def run_self_test() -> Dict[str, Any]:
     chat_txt = extract_text_from_hf_row({"messages": [{"role": "user", "content": "Solve x^2=4"}, {"role": "assistant", "content": "x = +-2"}]}, preferred_col="messages")
     assert "Solve x^2=4" in chat_txt and "x = +-2" in chat_txt
 
+    # 8. Drift-Priority Window Scheduler (zero starvation + >=1.5x focus on high-drift layers)
+    assert not reg_graft["enable_drift_priority"] and not reg_graft["dtr_refresh_on_resume"]
+    assert reg_s2a["enable_drift_priority"] and reg_s2a["dtr_refresh_on_resume"]
+    assert reg_cool["enable_drift_priority"] and not reg_cool["dtr_refresh_on_resume"]
+
+    sim_drift = [0.02] * 22
+    for hot_l in (7, 8, 9, 14, 15, 16):
+        sim_drift[hot_l] = 0.22
+    sim_visits = [0] * 22
+    prev_act: List[int] = []
+    for wc in range(16):
+        dw0, dw1 = compute_drift_priority_window_indices(
+            num_layers=22,
+            split_layer=11,
+            active_per_gpu=3,
+            window_cursor=wc,
+            layer_drift=sim_drift,
+            layer_visits=sim_visits,
+            prev_active=prev_act,
+            priority_tau=1.5,
+            starvation_period=4,
+        )
+        assert len(dw0) == 3 and len(dw1) == 3
+        for idx in dw0 + dw1:
+            sim_visits[idx] += 1
+        prev_act = dw0 + dw1
+    assert all(v >= 1 for v in sim_visits), f"Starvation detected in drift-priority scheduler: {sim_visits}"
+    hot_mean_v = float(np.mean([sim_visits[i] for i in (7, 8, 9, 14, 15, 16)]))
+    cold_mean_v = float(np.mean([sim_visits[i] for i in range(22) if i not in (7, 8, 9, 14, 15, 16)]))
+    drift_focus_ratio = hot_mean_v / max(cold_mean_v, 1e-6)
+    assert 1.5 <= drift_focus_ratio <= 4.0, f"Drift focus ratio out of healthy [1.5x, 4.0x] band: {drift_focus_ratio:.2f}x ({sim_visits})"
+    assert min(sim_visits) >= 2, f"Cold layers under-visited in 16 windows: {sim_visits}"
+
+    # 9. Mid-Training Residual-Targeted DTR-1% Refresh strictly beats naive norm salience on post-graft weights
+    # Converged ternary columns sit near {-s1, +s1} (near-zero residual), while cols 64..71 sit at the 0.5*s1 dead-zone cliff
+    w_pg = np.where(rng.integers(0, 2, size=(64, 128)) == 1, 0.05, -0.05).astype(np.float32)
+    w_pg[:, :8] = np.where(rng.integers(0, 2, size=(64, 8)) == 1, 0.05, -0.05).astype(np.float32)
+    w_pg[:, 64:72] = np.where(rng.integers(0, 2, size=(64, 8)) == 1, 0.024, -0.024).astype(np.float32)
+    h_pg = np.ones((128,), dtype=np.float32)
+    h_pg[64:72] = 4.0
+    naive_prev = np.arange(8, dtype=np.int64)
+    dtr_ref_res = select_dtr_residual_salient_cols_np(w_pg, h_pg, n_sal=8, prev_cols=naive_prev)
+    assert dtr_ref_res["accepted"] and dtr_ref_res["relative_mse_gain_pct"] > 10.0, f"DTR refresh failed to beat naive cols: {dtr_ref_res}"
+    assert set(dtr_ref_res["cols"].tolist()) == set(range(64, 72)), f"Expected residual cols 64..71, got {dtr_ref_res['cols']}"
+
     return {
         "status": "PASS",
         "torch_available": TORCH_AVAILABLE,
@@ -2661,6 +3068,15 @@ def run_self_test() -> Dict[str, Any]:
         "lambda_q_check": {"step0": lq0, "mid": lq_mid, "end": lq_end},
         "window_coverage_layers": len(seen_layers),
         "int8_cache_rel_err": round(rel_err, 6),
+        "drift_priority_check": {
+            "all_22_covered": all(v >= 1 for v in sim_visits),
+            "min_visits_16w": int(min(sim_visits)),
+            "hot_vs_cold_ratio": round(drift_focus_ratio, 3),
+        },
+        "dtr_refresh_check": {
+            "accepted": dtr_ref_res["accepted"],
+            "relative_mse_gain_pct": round(dtr_ref_res["relative_mse_gain_pct"], 2),
+        },
         "focal_reverse_kl_check": {
             "weights_mean": round(foc_res["weights_mean"], 6),
             "hard_weight_share": round(foc_res["hard_weight_share"], 4),
@@ -2694,6 +3110,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--focal-easy-floor", type=float, default=0.15, help="Non-zero floor weight for bottom tokens")
     parser.add_argument("--enable-focal", action="store_true", help="Force-enable focal hard-token mining in any phase")
     parser.add_argument("--use-reasoning-stream", action="store_true", help="Force-enable ungated OpenR1-Math/CodeForces/SmolTalk stream")
+    parser.add_argument("--enable-drift-priority", action="store_true", help="Force-enable per-layer drift-priority active window scheduler")
+    parser.add_argument("--dtr-refresh-on-resume", action="store_true", help="Force-run 60s mid-training residual-targeted DTR-1% column refresh")
     parser.add_argument("--no-atlas", action="store_true")
     parser.add_argument("--no-export", action="store_true")
     parser.add_argument("--seed", type=int, default=2026)
@@ -2724,6 +3142,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         focal_easy_floor=args.focal_easy_floor,
         enable_focal_mining=True if args.enable_focal else None,
         use_reasoning_stream=True if args.use_reasoning_stream else None,
+        enable_drift_priority=True if args.enable_drift_priority else None,
+        dtr_refresh_on_resume=True if args.dtr_refresh_on_resume else None,
         compile_atlas_mid_4b=not args.no_atlas,
         export_final_pfrt=not args.no_export,
         seed=args.seed,
@@ -2741,6 +3161,8 @@ __all__ = [
     "compute_lambda_q_schedule",
     "compute_wsd_lr",
     "compute_active_window_indices",
+    "compute_drift_priority_window_indices",
+    "select_dtr_residual_salient_cols_np",
     "resolve_distill_regime",
     "compute_focal_token_weights_np",
     "compute_focal_blended_kl_np",
