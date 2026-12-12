@@ -1,0 +1,14 @@
+[package]
+name = "pfrt_apex_engine"
+version = "0.2.0"
+edition = "2021"
+authors = ["l4rp7"]
+description = "Pure-Rust PFR-T-Apex-3B runtime, BITCOS/LoopFold-B8 AVX2 kernels, .tfat-v2 CRLEM-v2 Atlas, and LoopMax+Mature-V self-speculative decoder"
+
+[dependencies]
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
