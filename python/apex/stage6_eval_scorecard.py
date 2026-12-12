@@ -117,9 +117,9 @@ PUBLISHED_REFERENCE_BASELINES: Dict[str, Dict[str, Any]] = {
         "humaneval": None,
         "mbpp": None,
         "gpqa_d": 0.6061,  # Published 8,192-tok thinking budget (71.72% non-thinking reported)
-        "aa_omniscience_acc": None,
-        "aa_omniscience_hallu": None,
-        "aa_omniscience_net": None,
+        "aa_omniscience_acc": 0.19,
+        "aa_omniscience_hallu": 0.27,
+        "aa_omniscience_net": -0.03,
         "published_notes": (
             "Artificial Analysis Intelligence Index = 15 (Dec 2026, #1 open weights <20B); "
             "GPQA-D 60.61% (8K thinking) / 71.72% (non-thinking); Knowledge avg 64.04%."

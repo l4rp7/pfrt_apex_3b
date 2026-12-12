@@ -2416,6 +2416,116 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         )
     )
 
+    # ------------------------------------------------------------------
+    # 6G. Real CPU Semantic .tfat-v2 Fact Atlas & AA-Omniscience 2-Signal Gate
+    # ------------------------------------------------------------------
+    rc_fa, faj, err_fa, ms_fa = _run_py_selftest(PYTHON_DIR / "apex" / "fact_atlas_omniscience.py")
+    osim = faj.get("omniscience_sim", {})
+    fa_ok = (
+        rc_fa == 0
+        and faj.get("status") == "PASS"
+        and float(faj.get("exact_hit_rate", 0.0)) == 1.0
+        and float(faj.get("paraphrase_recall", 0.0)) >= 0.99
+        and bool(faj.get("conflict_abstained", False))
+        and float(osim.get("net_gain", 0.0)) >= 0.20
+    )
+    checks.append(
+        CheckResult(
+            name="fact_atlas_omniscience_gate_selftest",
+            passed=fa_ok,
+            detail=(
+                f"slots={faj.get('compiled_slots')}, exact_hit={faj.get('exact_hit_rate')}, "
+                f"para_recall={faj.get('paraphrase_recall')}, "
+                f"omni_net={osim.get('raw_net_index')}->{osim.get('gated_net_index')} "
+                f"(+{osim.get('net_gain')}), golden_p={faj.get('rust_parity_golden_p_correct')}, "
+                f"elapsed={ms_fa:.0f}ms"
+                + (f" err={err_fa[:100]}" if rc_fa != 0 else "")
+            ),
+            metrics={"omniscience_net_gain": osim.get("net_gain")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6H. Goldilocks 1/4-3/4 Phase-Branching Modal H100 RLVR Harness
+    # ------------------------------------------------------------------
+    rc_rl, rlj, err_rl, ms_rl = _run_py_selftest(PYTHON_DIR / "apex" / "modal_h100_rl_harness.py")
+    rl_ok = (
+        rc_rl == 0
+        and rlj.get("status") == "PASS"
+        and bool(rlj.get("budget_kill_switch_ok", False))
+        and bool(rlj.get("ast_sandbox_blocked_os", False))
+        and float(rlj.get("goldilocks_focus_ratio", 0.0)) >= 2.0
+        and bool(rlj.get("dapo_degenerate_skipped", False))
+    )
+    checks.append(
+        CheckResult(
+            name="modal_h100_goldilocks_rl_harness_selftest",
+            passed=rl_ok,
+            detail=(
+                f"goldilocks_focus={rlj.get('goldilocks_focus_ratio')}x, "
+                f"anti_bloat_gain={rlj.get('anti_bloat_concise_gain')}, "
+                f"ast_sandbox={rlj.get('ast_sandbox_blocked_os')}, "
+                f"kill_switch={rlj.get('budget_kill_switch_ok')}, elapsed={ms_rl:.0f}ms"
+                + (f" err={err_rl[:100]}" if rc_rl != 0 else "")
+            ),
+            metrics={"goldilocks_focus_ratio": rlj.get("goldilocks_focus_ratio")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6I. Weekly 30h Self-Improving RSI Orchestrator & 2-Sigma Promotion Gate
+    # ------------------------------------------------------------------
+    rc_wr, wrj, err_wr, ms_wr = _run_py_selftest(PYTHON_DIR / "apex" / "weekly_rsi_runner.py")
+    wr_ok = (
+        rc_wr == 0
+        and wrj.get("status") == "PASS"
+        and float(wrj.get("w1_promoted_z", 0.0)) >= 2.0
+        and bool(wrj.get("w2_noisy_rolled_back", False))
+        and bool(wrj.get("w2_forgetting_blocked", False))
+        and wrj.get("w2_clean_promoted_version") == "v2.5.W2"
+    )
+    checks.append(
+        CheckResult(
+            name="weekly_rsi_2sigma_orchestrator_selftest",
+            passed=wr_ok,
+            detail=(
+                f"weekly_h={wrj.get('planned_weekly_hours')}h, w1_z={wrj.get('w1_promoted_z')}, "
+                f"noisy_rollback={wrj.get('w2_noisy_rolled_back')}, "
+                f"forgetting_blocked={wrj.get('w2_forgetting_blocked')}, "
+                f"version={wrj.get('w2_clean_promoted_version')}, elapsed={ms_wr:.0f}ms"
+                + (f" err={err_wr[:100]}" if rc_wr != 0 else "")
+            ),
+            metrics={"weekly_rsi_w1_z": wrj.get("w1_promoted_z")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6J. Adaptive Test-Time Loop-Depth & Verifier-Guided PRMV Controller
+    # ------------------------------------------------------------------
+    rc_ttt, tttj, err_ttt, ms_ttt = _run_py_selftest(PYTHON_DIR / "apex" / "adaptive_ttt_controller.py")
+    ttt_ctrl_ok = (
+        rc_ttt == 0
+        and tttj.get("status") == "PASS"
+        and float(tttj.get("flops_saved_vs_fixed_k2_pct", 0.0)) > 5.0
+        and int(tttj.get("code_early_stop_branches", 99)) == 2
+        and int(tttj.get("math_prmv_branches", 99)) == 3
+        and bool(tttj.get("budget_pacer_verified", False))
+    )
+    checks.append(
+        CheckResult(
+            name="adaptive_ttt_loop_and_prmv_controller_selftest",
+            passed=ttt_ctrl_ok,
+            detail=(
+                f"mean_k={tttj.get('mean_adaptive_k')}, flops_saved={tttj.get('flops_saved_vs_fixed_k2_pct')}%, "
+                f"code_early_stop={tttj.get('code_early_stop_branches')}/8 ({tttj.get('code_compute_saved_pct')}% saved), "
+                f"math_prmv={tttj.get('math_prmv_branches')}/8 ({tttj.get('math_compute_saved_pct')}% saved), "
+                f"elapsed={ms_ttt:.0f}ms"
+                + (f" err={err_ttt[:100]}" if rc_ttt != 0 else "")
+            ),
+            metrics={"adaptive_ttt_flops_saved_pct": tttj.get("flops_saved_vs_fixed_k2_pct")},
+        )
+    )
+
     return GateResult(
         gate_id=6,
         title="Full v2.5 + Stage 4/5/6 + TRC Pod Trainer + Demo + Rust Parity Gate",

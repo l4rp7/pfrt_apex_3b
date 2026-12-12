@@ -2185,6 +2185,170 @@ pub struct AtlasQueryResult {
     pub had_conflict: bool,
 }
 
+/// Canonical 2-Signal AA-Omniscience abstention decision (bit-exact with Python `fact_atlas_omniscience.py`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OmniscienceDecision {
+    AnswerGrounded,
+    AnswerParametric,
+    AbstainConflict,
+    AbstainUncertain,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct OmniscienceGateConfig {
+    pub entropy_ref: f64,
+    pub w_entropy: f64,
+    pub w_logit_margin: f64,
+    pub w_loop_stability: f64,
+    pub loop_stability_ref: f64,
+    pub w_internal_logit: f64,
+    pub w_atlas_signal: f64,
+    pub gate_bias: f64,
+    pub answer_threshold: f64,
+    pub atlas_grounding_min_conf: f64,
+    pub atlas_grounding_max_hamming: u32,
+    pub hamming_margin_ref: f64,
+}
+
+impl Default for OmniscienceGateConfig {
+    fn default() -> Self {
+        Self {
+            entropy_ref: 1.45,
+            w_entropy: 1.35,
+            w_logit_margin: 0.85,
+            w_loop_stability: 2.40,
+            loop_stability_ref: 0.82,
+            w_internal_logit: 0.90,
+            w_atlas_signal: 3.20,
+            gate_bias: -0.35,
+            answer_threshold: 0.54,
+            atlas_grounding_min_conf: 0.58,
+            atlas_grounding_max_hamming: 84,
+            hamming_margin_ref: 6.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct OmniscienceGateOutput {
+    pub decision: OmniscienceDecision,
+    pub p_correct: f64,
+    pub expected_omniscience_ev: f64,
+    pub internal_score: f64,
+    pub atlas_signal: f64,
+    pub should_answer: bool,
+}
+
+#[inline]
+fn gate_sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        let z = (-x.min(60.0)).exp();
+        1.0 / (1.0 + z)
+    } else {
+        let z = x.max(-60.0).exp();
+        z / (1.0 + z)
+    }
+}
+
+#[inline]
+fn gate_logit(p: f64) -> f64 {
+    let pc = p.clamp(1e-5, 1.0 - 1e-5);
+    (pc / (1.0 - pc)).ln()
+}
+
+/// Evaluate exact 2-signal AA-Omniscience abstention gate combining model-internal calibration
+/// (entropy, logit margin, 2-loop cosine stability) with external `.tfat-v2` Fact Atlas grounding.
+pub fn evaluate_omniscience_gate(
+    token_entropy: f64,
+    logit_margin: f64,
+    loop_cos_sim: f64,
+    atlas_min_hamming: u32,
+    atlas_second_hamming: u32,
+    atlas_confidence: f64,
+    had_conflict: bool,
+    cfg: &OmniscienceGateConfig,
+) -> OmniscienceGateOutput {
+    if had_conflict {
+        return OmniscienceGateOutput {
+            decision: OmniscienceDecision::AbstainConflict,
+            p_correct: 0.0,
+            expected_omniscience_ev: 0.0,
+            internal_score: 0.0,
+            atlas_signal: 0.0,
+            should_answer: false,
+        };
+    }
+
+    let int_z = cfg.w_entropy * (cfg.entropy_ref - token_entropy)
+        + cfg.w_logit_margin * logit_margin
+        + cfg.w_loop_stability * (loop_cos_sim - cfg.loop_stability_ref);
+    let internal_score = gate_sigmoid(int_z);
+
+    let hamming_gap = atlas_second_hamming.saturating_sub(atlas_min_hamming) as f64;
+    let gap_factor = gate_sigmoid(0.25 * (hamming_gap - cfg.hamming_margin_ref));
+    let dist_factor = (1.0 - (atlas_min_hamming as f64) / 128.0).clamp(0.0, 1.0);
+    let conf_clamped = atlas_confidence.clamp(0.0, 1.0);
+    let atlas_signal = conf_clamped * dist_factor * gap_factor;
+
+    let combined_z = cfg.w_internal_logit * gate_logit(internal_score)
+        + cfg.w_atlas_signal * atlas_signal
+        + cfg.gate_bias;
+    let p_correct = gate_sigmoid(combined_z);
+    let ev = 2.0 * p_correct - 1.0;
+
+    let atlas_strong = conf_clamped >= cfg.atlas_grounding_min_conf
+        && atlas_min_hamming <= cfg.atlas_grounding_max_hamming
+        && atlas_signal >= 0.25;
+
+    if p_correct >= cfg.answer_threshold {
+        let decision = if atlas_strong {
+            OmniscienceDecision::AnswerGrounded
+        } else {
+            OmniscienceDecision::AnswerParametric
+        };
+        OmniscienceGateOutput {
+            decision,
+            p_correct,
+            expected_omniscience_ev: ev,
+            internal_score,
+            atlas_signal,
+            should_answer: true,
+        }
+    } else {
+        OmniscienceGateOutput {
+            decision: OmniscienceDecision::AbstainUncertain,
+            p_correct,
+            expected_omniscience_ev: ev,
+            internal_score,
+            atlas_signal,
+            should_answer: false,
+        }
+    }
+}
+
+impl AtlasQueryResult {
+    /// Evaluate 2-signal AA-Omniscience abstention gate directly on this `.tfat-v2` query result.
+    pub fn evaluate_omniscience(
+        &self,
+        token_entropy: f64,
+        logit_margin: f64,
+        loop_cos_sim: f64,
+        second_hamming: u32,
+        cfg: &OmniscienceGateConfig,
+    ) -> OmniscienceGateOutput {
+        evaluate_omniscience_gate(
+            token_entropy,
+            logit_margin,
+            loop_cos_sim,
+            self.min_hamming,
+            second_hamming,
+            self.confidence as f64,
+            self.had_conflict,
+            cfg,
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CrlemAuthorityResult {
     pub path: CrlemArbitrationPath,
@@ -3621,6 +3785,43 @@ mod tests {
         assert_eq!(cache.eviction_count(), 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_omniscience_gate_python_parity_golden() {
+        let cfg = OmniscienceGateConfig::default();
+        let out = evaluate_omniscience_gate(0.80, 2.40, 0.92, 24, 108, 0.8125, false, &cfg);
+        assert_eq!(out.decision, OmniscienceDecision::AnswerGrounded);
+        assert!(out.should_answer);
+        assert!((out.p_correct - 0.990090).abs() < 1e-5, "got p_correct={}", out.p_correct);
+        assert!(out.expected_omniscience_ev > 0.95);
+    }
+
+    #[test]
+    fn test_omniscience_gate_conflict_and_uncertainty_abstention() {
+        let cfg = OmniscienceGateConfig::default();
+        let conflict = evaluate_omniscience_gate(0.10, 6.0, 0.99, 0, 120, 1.0, true, &cfg);
+        assert_eq!(conflict.decision, OmniscienceDecision::AbstainConflict);
+        assert!(!conflict.should_answer);
+
+        let uncertain = evaluate_omniscience_gate(2.40, 0.25, 0.62, 118, 122, 0.08, false, &cfg);
+        assert_eq!(uncertain.decision, OmniscienceDecision::AbstainUncertain);
+        assert!(!uncertain.should_answer);
+        assert!(uncertain.expected_omniscience_ev < 0.0);
+    }
+
+    #[test]
+    fn test_omniscience_gate_parametric_answer_via_query_result() {
+        let cfg = OmniscienceGateConfig::default();
+        let qr = AtlasQueryResult {
+            value: vec![0.0; 16],
+            min_hamming: 118,
+            confidence: 0.08,
+            had_conflict: false,
+        };
+        let out = qr.evaluate_omniscience(0.35, 3.80, 0.96, 124, &cfg);
+        assert_eq!(out.decision, OmniscienceDecision::AnswerParametric);
+        assert!(out.should_answer);
     }
 }
 
