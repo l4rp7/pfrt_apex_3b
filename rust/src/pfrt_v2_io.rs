@@ -325,6 +325,16 @@ pub struct ApexConfig {
     pub ft_lmh_entropy_threshold: f32,
     pub residual_kv_bits: usize,
     pub tie_word_embeddings: bool,
+    // v2.5 frontier fields (optional/defaulted for 100% v2.0 backward compatibility)
+    pub enable_dtr_1pct: bool,
+    pub dtr_salient_fraction: f32,
+    pub enable_xhc_flash: bool,
+    pub xhc_n_streams: usize,
+    pub xhc_k_active: usize,
+    pub enable_infiloop_anchor: bool,
+    pub infiloop_anchor_beta: f32,
+    pub enable_l_prm: bool,
+    pub l_prm_hidden: usize,
 }
 
 impl ApexConfig {
@@ -352,6 +362,15 @@ impl ApexConfig {
             ft_lmh_entropy_threshold: 0.65,
             residual_kv_bits: 2,
             tie_word_embeddings: false,
+            enable_dtr_1pct: true,
+            dtr_salient_fraction: 0.01,
+            enable_xhc_flash: true,
+            xhc_n_streams: 16,
+            xhc_k_active: 4,
+            enable_infiloop_anchor: true,
+            infiloop_anchor_beta: 0.08,
+            enable_l_prm: true,
+            l_prm_hidden: 160,
         }
     }
 
@@ -379,6 +398,15 @@ impl ApexConfig {
             ft_lmh_entropy_threshold: 0.65,
             residual_kv_bits: 2,
             tie_word_embeddings: false,
+            enable_dtr_1pct: true,
+            dtr_salient_fraction: 0.01,
+            enable_xhc_flash: true,
+            xhc_n_streams: 16,
+            xhc_k_active: 4,
+            enable_infiloop_anchor: true,
+            infiloop_anchor_beta: 0.08,
+            enable_l_prm: true,
+            l_prm_hidden: 160,
         }
     }
 
@@ -405,7 +433,11 @@ impl ApexConfig {
                 "\"vocab_size\":{},\"hot_vocab_size\":{},\"max_position_embeddings\":{},\"rope_theta\":{:?},",
                 "\"num_loops_base\":{},\"max_loops\":{},\"arloop_window\":{},\"sccbb_n_atoms\":{},",
                 "\"atlas_dim\":{},\"boundary_guard_int4\":{},\"ft_lmh_entropy_threshold\":{:?},",
-                "\"residual_kv_bits\":{},\"tie_word_embeddings\":{}}}"
+                "\"residual_kv_bits\":{},\"tie_word_embeddings\":{},",
+                "\"enable_dtr_1pct\":{},\"dtr_salient_fraction\":{:?},",
+                "\"enable_xhc_flash\":{},\"xhc_n_streams\":{},\"xhc_k_active\":{},",
+                "\"enable_infiloop_anchor\":{},\"infiloop_anchor_beta\":{:?},",
+                "\"enable_l_prm\":{},\"l_prm_hidden\":{}}}"
             ),
             mini_json::escape_string(&self.arch),
             mini_json::escape_string(&self.base_model_id),
@@ -427,7 +459,16 @@ impl ApexConfig {
             if self.boundary_guard_int4 { "true" } else { "false" },
             self.ft_lmh_entropy_threshold,
             self.residual_kv_bits,
-            if self.tie_word_embeddings { "true" } else { "false" }
+            if self.tie_word_embeddings { "true" } else { "false" },
+            if self.enable_dtr_1pct { "true" } else { "false" },
+            self.dtr_salient_fraction,
+            if self.enable_xhc_flash { "true" } else { "false" },
+            self.xhc_n_streams,
+            self.xhc_k_active,
+            if self.enable_infiloop_anchor { "true" } else { "false" },
+            self.infiloop_anchor_beta,
+            if self.enable_l_prm { "true" } else { "false" },
+            self.l_prm_hidden
         )
     }
 
@@ -465,6 +506,15 @@ impl ApexConfig {
             ft_lmh_entropy_threshold: opt_f32(obj, "ft_lmh_entropy_threshold")?.unwrap_or(0.65),
             residual_kv_bits: opt_usize(obj, "residual_kv_bits")?.unwrap_or(2),
             tie_word_embeddings: opt_bool(obj, "tie_word_embeddings")?.unwrap_or(false),
+            enable_dtr_1pct: opt_bool(obj, "enable_dtr_1pct")?.unwrap_or(true),
+            dtr_salient_fraction: opt_f32(obj, "dtr_salient_fraction")?.unwrap_or(0.01),
+            enable_xhc_flash: opt_bool(obj, "enable_xhc_flash")?.unwrap_or(true),
+            xhc_n_streams: opt_usize(obj, "xhc_n_streams")?.unwrap_or(16),
+            xhc_k_active: opt_usize(obj, "xhc_k_active")?.unwrap_or(4),
+            enable_infiloop_anchor: opt_bool(obj, "enable_infiloop_anchor")?.unwrap_or(true),
+            infiloop_anchor_beta: opt_f32(obj, "infiloop_anchor_beta")?.unwrap_or(0.08),
+            enable_l_prm: opt_bool(obj, "enable_l_prm")?.unwrap_or(true),
+            l_prm_hidden: opt_usize(obj, "l_prm_hidden")?.unwrap_or(160),
         })
     }
 }
@@ -923,6 +973,47 @@ impl PfrtV2Writer {
             scale,
             128,
             None,
+            packed.to_vec(),
+        )
+    }
+
+    /// Add a pre-packed `"I2_S"` tensor with optional v2.5 metadata (`pure_trits`, `logical_shape`),
+    /// matching Python `export_pfrt_v2.py` DTR-1% `dtr_q2` wire encoding bit-for-bit.
+    pub fn add_i2s_with_meta(
+        &mut self,
+        name: impl Into<String>,
+        rows: usize,
+        cols: usize,
+        scale: f32,
+        packed: &[u8],
+        pure_trits: bool,
+        logical_shape: Option<[usize; 2]>,
+    ) -> Result<(), PfrtV2Error> {
+        let mut meta_entries = Vec::new();
+        if pure_trits {
+            meta_entries.push(("pure_trits".to_string(), mini_json::JsonValue::Bool(true)));
+        }
+        if let Some([lr, lc]) = logical_shape {
+            meta_entries.push((
+                "logical_shape".to_string(),
+                mini_json::JsonValue::Array(vec![
+                    mini_json::JsonValue::Int(lr as i64),
+                    mini_json::JsonValue::Int(lc as i64),
+                ]),
+            ));
+        }
+        let meta = if meta_entries.is_empty() {
+            None
+        } else {
+            Some(mini_json::JsonValue::Object(meta_entries))
+        };
+        self.add_raw(
+            name,
+            PfrtV2Dtype::I2S,
+            vec![rows, cols],
+            scale,
+            128,
+            meta,
             packed.to_vec(),
         )
     }
@@ -1791,5 +1882,75 @@ mod tests {
         // Duplicate tensor name
         bad_w.add_f32("dup", vec![1], &[0.0]).unwrap();
         assert!(bad_w.add_f32("dup", vec![1], &[1.0]).is_err());
+    }
+
+    #[test]
+    fn test_v25_config_compat_and_i2s_meta_roundtrip() {
+        let mut cfg = ApexConfig::tiny_smoke();
+        cfg.enable_dtr_1pct = true;
+        cfg.dtr_salient_fraction = 0.02;
+        cfg.enable_xhc_flash = true;
+        cfg.xhc_n_streams = 8;
+        cfg.xhc_k_active = 2;
+        cfg.enable_infiloop_anchor = true;
+        cfg.infiloop_anchor_beta = 0.12;
+        cfg.enable_l_prm = true;
+        cfg.l_prm_hidden = 96;
+
+        let mut writer = PfrtV2Writer::new(cfg.clone());
+        let i2s_blob = vec![0x55u8; 4 * 32]; // 4x128 padded pure trits
+        writer
+            .add_i2s_with_meta(
+                "layers.0.self_attn.q_proj.dtr_q2",
+                4,
+                128,
+                1.0,
+                &i2s_blob,
+                true,
+                Some([4, 32]),
+            )
+            .expect("add_i2s_with_meta");
+        let bytes = writer.to_bytes().expect("serialize v2.5");
+        let loaded = PfrtV2File::from_bytes(&bytes).expect("parse v2.5");
+        loaded
+            .verify_64_byte_alignment(true)
+            .expect("v2.5 64-byte alignment");
+        assert_eq!(loaded.config, cfg);
+
+        let desc = loaded
+            .get_desc("layers.0.self_attn.q_proj.dtr_q2")
+            .expect("dtr_q2 desc");
+        assert_eq!(desc.dtype, PfrtV2Dtype::I2S);
+        assert_eq!(desc.shape, vec![4, 128]);
+        assert_eq!(desc.scale, 1.0);
+        let meta_obj = desc.meta.as_ref().and_then(|m| m.as_object()).expect("meta obj");
+        assert_eq!(
+            find_key(meta_obj, "pure_trits"),
+            Some(&mini_json::JsonValue::Bool(true))
+        );
+        let lshape = find_key(meta_obj, "logical_shape")
+            .and_then(|v| v.as_array())
+            .expect("logical_shape");
+        assert_eq!(lshape.len(), 2);
+        assert_eq!(lshape[0].as_usize(), Some(4));
+        assert_eq!(lshape[1].as_usize(), Some(32));
+
+        // Backward compatibility: v2.0 config JSON missing all v2.5 fields parses with defaults
+        let v20_json = concat!(
+            "{\"format_version\":2,\"arch\":\"pfrt_apex_v2\",",
+            "\"config\":{\"hidden_size\":256,\"intermediate_size\":512,",
+            "\"num_hidden_layers\":4,\"num_attention_heads\":4,",
+            "\"num_key_value_heads\":2,\"vocab_size\":512},\"tensors\":[]}"
+        );
+        let hdr = parse_header_json(v20_json.to_string()).expect("v2.0 compat parse");
+        assert!(hdr.config.enable_dtr_1pct);
+        assert_eq!(hdr.config.dtr_salient_fraction, 0.01);
+        assert!(hdr.config.enable_xhc_flash);
+        assert_eq!(hdr.config.xhc_n_streams, 16);
+        assert_eq!(hdr.config.xhc_k_active, 4);
+        assert!(hdr.config.enable_infiloop_anchor);
+        assert_eq!(hdr.config.infiloop_anchor_beta, 0.08);
+        assert!(hdr.config.enable_l_prm);
+        assert_eq!(hdr.config.l_prm_hidden, 160);
     }
 }

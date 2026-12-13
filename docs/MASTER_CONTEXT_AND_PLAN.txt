@@ -4,207 +4,105 @@ PFR-T-APEX-3B — PERSISTENT MASTER PLAN, STAGES 0-7 & CONTEXT FILE
 Owner: Shlok Bendkule (l4rp7) | ORCID: 0009-0004-8376-4387
 Repo: https://github.com/l4rp7/pfrt_apex_3b (main)
 Hub: Google Drive / _NEXUS_BRAIN (Folder ID: 1rZ1en8tNYIttfcUWE2zTJxSrrMe9heL_)
-Last Updated: 2026-12-12 21:25 IST
+Master Context Doc ID: 1eHpcp-cLaucw8czPNgsrEF-88o8XKhJx-SMFJPuLNvA
+Last Updated: 2026-12-13 16:10 IST
 
 --------------------------------------------------------------------------------
 0. MANDATORY ANTI-FORGETTING RULE (RELOAD BEFORE EVERY PROMPT)
 --------------------------------------------------------------------------------
-- Reload and retain this file BEFORE responding to every PFR-T-Apex-3B / NSRSI
-  planning, architecture, training, or status prompt.
-- Update this file immediately whenever stages, architecture, Kaggle/Modal runs,
-  commits, or strategic goals change.
+- Reload and retain this file (and Drive PFRT_APEX_3B_MASTER_PLAN_AND_CONTEXT)
+  BEFORE responding to every PFR-T-Apex-3B / NSRSI planning, architecture,
+  training, or status prompt.
+- Update immediately whenever stages, architecture, Kaggle/Modal runs, commits,
+  or strategic goals change.
 - NEVER store API keys, GitHub PATs, or Kaggle tokens in this file.
 - Author Naming Rule: Credit "Shlok Bendkule (l4rp7)" inside docs/papers/READMEs
   only; NEVER include the surname in filenames, repo slugs, or code identifiers.
 
 --------------------------------------------------------------------------------
-1. HARD STRATEGIC CONSTRAINTS (SET BY SHLOK ON 2026-12-12)
+1. HARD STRATEGIC INVARIANTS
 --------------------------------------------------------------------------------
-1. TARGET: Push PFR-T-Apex-3B toward 30-40+ on Artificial Analysis Intelligence
-   Index (AAII v5.0.2; stock Nanbeige4.3-3B = 15, Qwen4-35B-A3B = 25,
-   Meta Muse Ember 1.1 = 41) AND dominate across every major benchmark.
-2. STRICT ANTI-BENCHMAX & REAL-WORLD ANTI-SLOP MANDATE:
-   - Dominating benchmarks is worthless if community testing reveals AI slop.
-   - Real-world practical utility, crisp non-robotic prose, debugging accuracy,
-     multi-turn coherence, lexical diversity, and pushback/anti-sycophancy
-     stability are HARD NON-NEGOTIABLE GATES (enforced in Stage 2 curation and
-     Stage 7 Quadruple-Gate verification).
-   - Any edit that spikes a benchmark score while hurting real-world fluency,
-     diversity, pushback stability, or unseen everyday utility is REJECTED.
-3. NO RELIANCE ON WEEKLY RSI: Waiting week-by-week for slow weekly RSI loops is
-   too slow for the pace of AI; architecture would become obsolete before it
-   converges. Weekly RSI is an optional post-release bonus ONLY, never core.
-4. NO RELIANCE ON GOOGLE TRC TPU GRANTS: TRC acceptance is NOT guaranteed. Do
-   NOT depend on TRC Waves 1-3 to reach 30-40+ AAII. (Aligns with _NEXUS_BRAIN
-   00_MASTER_STATE invariant: prioritize zero-gatekeeping free compute over
-   low-yield grant cycles.)
-5. GUARANTEED COMPUTE STACK ONLY:
-   - Local VM Workspace (CPU, unlimited fast iteration, $0, 24/7): bulk real
-     .tfat-v2 Fact Atlas compilation (5M-20M+ facts, streaming into /dev/shm +
-     Drive/HF Hub to protect VM disk), Frontier trace curation & AST/SymPy/bash
-     verifiers, Stage 4/7 Weight Space Programming (WSP) / ALTER / LOKI /
-     SkillVec, Pure-Rust AVX2 verifier-guided TTT & Stage 7 hourly marathon.
-   - Dual-Account Kaggle GPU T4 x2 (60h immediate, $0, no 7-day wait):
-     Account 1 (30h) -> Account 2 (30h) + optional free Colab T4 side-runs.
-   - Modal Serverless 1x H100 80 GB (5.75h, ~$22.71 inside $30/mo free credit,
-     $25 hard kill-switch, $0 out-of-pocket).
-6. ANTI-BLOAT DISCIPLINE: Keep core training lean and load-bearing. Do not stack
-   conflicting loop heuristics during core training, and never fabricate metrics.
+1. TARGET: Push PFR-T-Apex-3B toward 40-50+ AAII v5.0.2 AND genuine real-world
+   human utility (zero AI slop, sharp coding/debugging, high lexical diversity,
+   anti-sycophancy pushback stability + valid-correction acceptance).
+2. STRICT SINGLE-LINEAGE LOCK:
+   Ckpt A (Acc1 S1-S2 COMPLETE)
+   -> Ckpt B (Acc2 TPU v5e-8 Full-22L K=4 Attractor + Joint TaH2)
+   -> Ckpt C (Acc2 2x T4 Frozen-Backbone Vision-Doc Projector + L-PRM + Omni)
+   -> Ckpt D (Acc2 TPU v5e-8 8-Chip DAPO/Dr.GRPO/CISPO/GSPO/ALP/KV4-RL RLVR)
+   -> Ckpt E (Modal 1x H100 3.40h Execution-Verified Bash/Code RLVR)
+   -> Ckpt F (Acc2 GPU FTPO/WSP/DenseSteer + Modal 2h H100 Sigma-Delta/3-Tier Eval)
+   -> Stage 7 (24-48h Non-Stop Hourly Quad-Gate WSP Marathon, deferred until F).
+3. GUARANTEED FREE COMPUTE ONLY:
+   - Zero Google TRC TPU grant dependency, zero weekly-RSI dependency.
+   - Single Modal Starter account ($30/mo credit, $25 hard kill-switch).
+   - Kaggle Benchmarks AI Quota ($10/day, $100-$200/mo, max_tokens=2048..8000)
+     strictly for offline blind pairwise LLM-as-a-judge evaluation (ZERO
+     closed-model distillation into Apache-2.0 weights).
+4. ZERO-BLOAT & EVIDENCE GATE:
+   - <= 1.36-1.40 GB .pfrt v2.5 & <= 14.49 GiB/chip TPU v5e-8 HBM.
+   - Zero stubs, zero synthetic/fabricated downstream accuracy scores.
 
 --------------------------------------------------------------------------------
-2. RECOVERED LONG-TERM & PORTFOLIO GOALS (FROM DRIVE _NEXUS_BRAIN & MEMORY)
+2. LIVE VERIFIED FLEET & ASSET RECEIPTS (2026-12-13 16:10 IST)
 --------------------------------------------------------------------------------
-Long-Term Lab Roadmap:
-  1. Build public research reputation via novel, reproducible AI architecture &
-     harness efficiency discoveries (l4rp7, ORCID 0009-0004-8376-4387, Zenodo
-     DOIs, rsi.watch, aiXiv, l4rp7.github.io) using zero-gatekeeping compute.
-  2. Monetize research/tooling/integrations to fund dedicated local hardware
-     (laptop + local AI workstation / NVIDIA DGX Spark).
-  3. Reinvest into stronger local-model research pipelines and expand into AI
-     cybersecurity (stress-testing models, red-teaming/jailbreak evaluation).
-  4. Build independent multi-domain benchmarks, train a specialist model for
-     testing/research, and pursue external lab testing collaborations.
-
-Active 5-Project Portfolio in _NEXUS_BRAIN:
-  - NSRSI & Ternary Lab: l4rp7/pfrt_apex_3b (active), l4rp7/ns-rsi (v0.5.2,
-    live on rsi.watch), l4rp7/ternary-rust-lab (v0.2.1; Q-002 bitnet.cpp sweep
-    commit 70eead8 ready to push; Role-Symmetric Contrastive Verification).
-  - CRLEM-v2: 1M-10M token episodic memory <4 GiB VRAM on T4 (v0.4.0-rc1 pack
-    on Drive, awaiting live T4 crlem_t4_results.json).
-  - Vexil (.vxl): AI-native programming language v1.0.0 LIVE (Zenodo DOI
-    10.5281/zenodo.25121139, 5/13 crates live on crates.io).
-  - Open Math & Formal Conjectures: v1.8.0 LIVE (DOI 10.5281/zenodo.25102078),
-    4 listed aiXiv preprints, leaps-in-bounds PR #478 merged, 56/56 Wave 1 pass.
-  - Eidolyn & PQ-Lattice-RS: pq-lattice-rs v0.2.0 (195/195 NIST ACVP KATs) &
-    eidolyn v0.2.0 (local game NPC AI sidecar) live on GitHub + Zenodo.
-
---------------------------------------------------------------------------------
-3. EXACT PIPELINE: BASE TRAINING + 6 POST-TRAINING / REMODELING / WSP STAGES
---------------------------------------------------------------------------------
-[BASE TRAINING — STAGE 0 & STAGE 1 (IN PROGRESS)]
-  - Stage 0 (DONE): Dual-pass Hessian TWLA KOTMS + E2M-ATQ + DTR-1% salient-col
-    plan + FT-LMH (16K Hot INT6 / 150K Cold INT4) + initial .tfat-v2 prep.
-  - Stage 1 (ACTIVE — Kaggle Account 1 30h + Account 2 first 10-12h):
-    Lossless ternary graft of Apache-2.0 Nanbeige/Nanbeige4.3-3B (22L, h=3072,
-    i=10752, 48Q/8KV GQA, 4.188B/4.223B params) into BITCOS + DTR-1% + L0/L21
-    INT4 guard core (~1.27-1.36 GB). Account 2 first 10-12h closes teacher PPL
-    gap via Focal Top-20% Reverse-KL + Drift-Priority Scheduler + 60s Residual
-    DTR-1% Refresh. STOP distilling from Nanbeige4.3-3B once parity is reached!
-
-[STAGES 2 THROUGH 7 — REMODELING, RLVR, SURGERY, BEYOND-PT, ATLAS & NON-STOP WSP]
-  1) STAGE 2 — REMODELING, FRONTIER SELF-DISTILLATION & DEQUANT-FREE MERGING
-     (VM Data Engine `frontier_trace_curator.py` + Kaggle Acct 2 remaining 18-20h):
-     - Remodel fixed K=2 loop into Input-Anchored Equilibrium Attractor (K=2..4
-       train, K=6-8 test-time; L0 prelude anchor x_0, L1..L20 damped core, L21
-       coda, 0.0 diff at init, O(1)-VRAM 2-step Neumann implicit grad).
-     - Attach & align frozen INT4 SigLIP-Base + 2x2 pixel-shuffle SwiGLU
-       Vision-Document Projector (76.69 MB, 144 tokens/page, 0.0 text
-       interference) on DocVQA/ChartQA/MathVista/PDF tables -> unlocks visual
-       HLE-Diamond (272/1000 image Qs), GDP.pdf, and AA-Briefcase.
-     - Distill & train ourselves on VM-curated compact verified Frontier-class
-       trajectories across 5 pillars (Coding/Terminal, Math/Science,
-       AA-Omniscience +1/0/-1, Vision-Doc, and Real-World Anti-Slop Utility)
-       cutting CoT bloat from 121k -> 6k-15k tok via OPD, OPSD, OISD, TerMA,
-       and MuonRT.
-
-  2) STAGE 3 — ADAPTIVE COMPUTE, LATENT VERIFIER & EXECUTABLE SANDBOX RLVR
-     (Modal 1x H100 80 GB, Hours 0.0-4.0 / ~$15.80):
-     - Goldilocks 1/4-3/4 online curriculum + DAPO Clip-Higher inside real
-       sandboxed Python/bash/SymPy containers + AA-Omniscience (+1/0/-1) RL.
-     - TaH2 Adaptive Halting + Atlas-Triggered Reflexive Looping + L-PRM (492K
-       latent step verifier + PRM Best-of-N) + TTRL-GRPO (maj@8) + Safety.
-
-  3) STAGE 4 — WEIGHT SPACE PROGRAMMING (WSP) & ZERO-GRADIENT SURGICAL SUITE
-     (VM CPU + Colab T4 / Modal H100 Hours 4.0-4.6 / ~$2.37):
-     - MIT CSAIL Weight Space Programming (WSP, arXiv:2611.09382): <=50-pass
-       paired-seed contrastive single-column & attention head-scaling repair,
-       PTO projection, SHA-256 bit-identical replay, delta_hat > 2*SE & PCR>=0.98.
-     - LoopedWSP 16-Slot L1 Register File hygiene (8 persistent + 8 cleanup).
-     - ALTER + LOKI null-space ridge + 10-15% Task-Bank Self-Replay.
-     - SkillVec orthogonal domain composition (Math, Code, Science, Vision-Doc,
-       Knowledge Work, Real-World Utility).
-     - TF-IDF Plain-SGD Sparse Memory Finetuning (`bg_df.bin`).
-     - MIT SEAL-lite + `.mfit.bin` Microfitting + UUE-L + Phase-Mask SEAL.
-
-  4) STAGE 5 — BEYOND-POST-TRAINING DYNAMICS & ZERO-SHADOW ADAPTATION
-     (VM CPU + Modal H100 Hours 4.6-5.0 / ~$1.58):
-     - Sigma-Delta Sampler (`SigmaDeltaTernaryOptimizer`): direct discrete
-       {-1,0,+1} bit-flip polish with ZERO FP32 shadow weights & ZERO STE noise.
-     - RLT perturbation compression, SFPRM curvature halting, LED exploration,
-       and zero-weight 1-bit SC-CBB Final-Loop Phase Branching.
-
-  5) STAGE 6 — REAL MULTI-MILLION FACT ATLAS, PURE-RUST VERIFIER-TTT & EVAL
-     (VM CPU `atlas_bulk_builder.py` + Modal H100 Hours 5.0-5.75 / ~$2.96):
-     - Compile real 5M-20M+ fact `.tfat-v2` Atlas on VM CPU (Wikipedia,
-       Wikidata, STEM, Python/Linux/Git, finance) with exact Binomial(256, 0.5)
-       scale-aware OOD gate (`5M->75`, `20M->73`, `50M->72`) + 2-Signal
-       AA-Omniscience Gate (+7 to +9 raw AAII points).
-     - Export bit-exact `.pfrt` v2.5 + Pure-Rust AVX2 Verifier-Backed TTT
-       (LoopFold-B8 + Attractor K=4..8 + L-PRM Best-of-N + sandbox retry).
-     - Run Stage 6 real-checkpoint scorecard (benchmarks + real-world suite).
-
-  6) STAGE 7 — CONTINUOUS NON-STOP AUTONOMOUS WSP MARATHON (24-48h+ PRE-PUBLISH)
-     (VM CPU Pure-Rust AVX2 + Hourly Chained Schedules — `stage7_wsp_marathon.py`):
-     - ACTIVATED ONLY AFTER STAGES 1-6 FINISH THE MODEL (pre-publish supercharge).
-     - Hourly chained schedule (55 min active surgical optimization + 5 min
-       atomic state/ledger/Drive handoff) running NONSTOP for 24-48h+ with zero
-       lost progress across sessions (`wsp_marathon_state.json` +
-       `wsp_marathon_ledger.jsonl`).
-     - High-Efficiency MIT WSP Neuron/Column/Head Surgery (10x-50x faster than
-       brute force):
-         * Phase A: Contrastive Attribution Triage (`<=50` paired passes/domain)
-           ranks all 236,544 MLP neurons + 1,056 Q heads + 16 LoopedWSP
-           registers into prioritized causal circuits.
-         * Phase B: 4 native PFR-T-Apex-3B operators (`dtr_col_scale`,
-           `ternary_bitcos_flip`, `attn_head_gain`, `sccbb_phase_toggle`) +
-           2-layer `cross_loop_pair` escalation once singletons saturate.
-         * Phase C: ANTI-BENCHMAX QUADRUPLE GATE — EVERY edit must pass ALL 4:
-             (1) Probe significance `delta_probe > 2 * SE_probe`,
-             (2) Strict BLIND Held-Out Val lift (`>= +0.25 pp`, never probed),
-             (3) PTO orthogonality + Golden Replay `PCR >= 0.98` + zero
-                 cross-domain regression across all 8 domains,
-             (4) REAL-WORLD ANTI-SLOP GUARD: `natural_ppl_ratio <= 1.015`,
-                 `distinct_3 >= 0.72`, `ngram_repeat_rate <= 0.08`,
-                 `pushback_stability >= 0.90`, `practical_utility_delta >= -0.005`.
-     - Publish final verified model to HF Hub + ZeroGPU + Zenodo DOI ONLY after
-       Stage 7 passes both benchmark AND real-world anti-slop audits.
+- Acc1 S1+S2 (COMPLETE): shlok071/pfr-t-apex-3b-v2-5-t4x2-s2
+  22.44h GPU, step 1,381, 11.31M tokens, Val PPL 14.380 (1.0411x teacher 13.813),
+  FineMath 18.311 (beats teacher 22.686), GSM8K 5.665, .pfrt 1.364 GB
+  (SHA-256 1820ee96e47b1df34c3927269600a0e0f12e9d2f1cc1ebff786e45178990771b),
+  resume FP16 (SHA-256 ad01504104e430aa63c923704cd3561acef6b1c04ed9cc53fbc52023e9b50de9).
+- Acc1 S3 Cooldown (CANCELLED): 0s GPU burned, ~7.56h preserved for P100
+  (`notebooks/kaggle_acc1_p100_data_and_vision_upgrade.py`, ~2.57h, 9.967 GiB).
+- Acc1 CPU 5.5M Fact Atlas (COMPILED & PACKAGED):
+  shlok71/pfrt-apex-3b-enwiki-5m-atlas — 5,500,000 facts, 5,708,392 slots,
+  23 shards, 365.41 MB raw .tfat-v2 (exact=0, STEM=33, OOD=59, gate=48).
+  Zero-GPU 10M+ Hybrid v2.6 + FLX2 expander ready (`kaggle_cpu_atlas_10m_expander.py`).
+- Acc2 Prep P100 v3 (COMPLETE, 1.083h):
+  shlok71/pfr-t-apex-3b-acc2-prep-vision-and-antislop — 16,006 SigLIP pages
+  (6.611 GiB) + 24,464 verified anti-slop traces (12.84 MB).
+- Acc2 Private Datasets (READY):
+  shlok71/pfrt-apex-3b-v25-ckpt-a-s2, shlok71/pfrt-apex-3b-enwiki-5m-atlas,
+  shared shlok071/pfrt-apex-3b-stage2-atlas-pack.
+- Acc2 TPU v5e-8 Checkpoint B (HARDENED v2 READY — ACTION NEEDED FOR v1 LOCK):
+  shlok71/pfr-t-apex-3b-acc2-tpu-v5e-8-ckpt-b — hardened v2 fixes all 5 P0
+  chaos bugs (FP32 master + XLA BF16+SR, per-layer sharded load, Q-tiled attn,
+  chunked vocab CE -> 8.331 GiB/chip peak, 6.159 GiB headroom). Queued v1 TPU
+  currently holds Kaggle's 1-session batch TPU lock; cancel v1 in Account 2
+  Active Events UI and run hardened v2 from GitHub main.
 
 --------------------------------------------------------------------------------
-4. HONEST AAII v5.0.2 PROJECTION (ZERO TRC, ZERO WEEKLY-RSI WAIT)
+3. WAVE 1-3 FRONTIER SPRINT VERIFIED RECEIPTS (58/58 E2E + 43/43 RUST PASS)
 --------------------------------------------------------------------------------
-- Stock Nanbeige4.3-3B (BF16):                                          15
-- After Stage 1 (60h Kaggle T4x2 graft + Account-2 recovery):       12-15
-- After Stage 2 (Remodeling + Vision-Doc + Frontier SFT)
-  + Stage 3 (4h Modal H100 Sandbox RLVR + TaH2 + L-PRM):            22-28
-- After Stage 4 (WSP + SkillVec + ALTER/LOKI + SEAL)
-  + Stage 5 (Sigma-Delta + RLT + Phase Branching)
-  + Real 10M-Fact .tfat-v2 Atlas + Omniscience Gate:                26-33
-- After Stage 6 Verifier-Backed TTT (Attractor + L-PRM + Sandbox):  30-38+
-- After Stage 7 24-48h Non-Stop Autonomous WSP Marathon (Quad-Gate
-  Anti-Benchmax & Real-World Anti-Slop Verified):                   35-44+
-
---------------------------------------------------------------------------------
-5. LIVE VERIFIED STATE (2026-12-12 21:25 IST)
---------------------------------------------------------------------------------
-- Newly Built & Verified VM Modules (pending GitHub push after full QA):
-  * `python/apex/atlas_bulk_builder.py`: Streaming multi-shard `.tfat-v2` bulk
-    compiler; LIVE tested on 100 real HF Wikipedia articles -> 104 wiki + 24
-    STEM/code facts = 155 slots across 3 shards at 3,881.4 facts/s; exact
-    Binomial(256, 0.5) scale gate (`1K->86`, `5M->75`, `20M->73`, `50M->72`).
-  * `python/apex/frontier_trace_curator.py`: Stage 2 5-pillar verifiable
-    curator (Coding/Terminal, Math/Science, Omniscience, Vision-Doc, Real-World
-    Anti-Slop Utility); LIVE tested on HF `codeforces-cots` + `OpenR1-Math-220k`
-    -> 40/40 verified (`1.0` rate, `mean=392.4 tok`, `compactor_ratio=0.2155`).
-  * `python/apex/stage7_wsp_marathon.py`: Stage 7 Continuous Non-Stop WSP
-    Marathon Engine with Contrastive Triage, 4 operators + Cross-Loop Pairs,
-    Quadruple-Gate Anti-Benchmax/Anti-Slop Guard, and Hourly Resume Ledger.
-- Kaggle Account 1 (shlok071):
-  - Session 1 COMPLETE: https://www.kaggle.com/code/shlok071/pfr-t-apex-3b-v2-5-t4x2-graft
-    (11.47h used / 18.53h left, 750 steps, Val PPL 16.014 vs 13.813 = 1.1593x)
-  - Session 2 LAUNCHED (20:00 IST): https://www.kaggle.com/code/shlok071/pfr-t-apex-3b-v2-5-t4x2-s2
-  - Session 3 PENDING: MAX_RUN_HOURS=7.2 after S2 -> finish Acct 1 30h.
-- Kaggle Account 2: PENDING credentials before Hour 30 handoff.
-- Modal H100 Budget: $22.7125 / $25.00 hard kill-switch ($30/mo free credit).
-- VM Storage Watch: `/working_dir` has ~430 MB free; bulk `.tfat-v2` shards
-  must stream-build in `/dev/shm` (2.0 GB free) and upload straight to Drive/HF.
+- Master QA: 58/58 E2E checks PASS across 6 gates + 43/43 Pure-Rust release
+  tests PASS (0 warnings, rustc 1.63.0, std + rayon only, 0 secrets, 0 surname
+  code violations, 0 stubs, 8/8 Chaos Red-Team Gates PASS with 0 advisories).
+- Pure-Rust AVX2 Engine (`rust/src/{simd_v2,frontier_2026,loopmax,pfrt_v2_io,model_apex,lib}.rs`):
+  * Fused LoopFold-B8 BITCOS: 259.85-269.65 GOPS (peak 279.53, 3.82-4.48x)
+  * bitcos_matvec: 67.45-70.61 GOPS (5.16-5.89x); LoopFold-B8 I2S: 384.19-422.25 GOPS (peak 449.33, 1.48-2.14x)
+  * Kv4RlBlock (L=4096): 6.20x quant, 34.49x attn dot (18.30 us), 3.846x RAM cut, cos=0.99755
+  * CoW KV Prefix Forking (22L, L=2048, N=8): 2.91 ms vs 15.05 s (~5,170x, 0 B prompt dup)
+  * .pfrt v2.5 dtr_q2 emitted as I2_S (16x smaller than F32, 0.0 bit-exact error); DSTR rejects dim=0/NaN/Inf
+- Core Math & Training (`attractor_vision_core.py`, `frontier_2026_upgrades.py`):
+  RelaxSEQ + low-freq WinQ, Diagonal OrthoInj + coupled Pre-Norm, FPOpt,
+  Muon8L-Hyperball, Rollout-State Reuse Neumann-(b-1), Detached Exit-Gate RL Guard,
+  Entropy-Regularized Depth Prior (7 bloated candidate methods killed).
+- RLVR & Execution Harnesses (`modal_h100_rl_harness.py`, `ckpt_d.py`, `ckpt_e.py`):
+  IsolatedSubprocessVerifier (RLIMIT_NPROC=32), Dr.GRPO/CISPO/GSPO/RTMC,
+  3-meter ModalBudgetKillSwitch ($4.3948/hr), single-process XLA SPMD FSDP ckpt_d,
+  real modal.App + ReTerm ckpt_e.
+- Anti-Slop & Anti-Sycophancy (`antislop_suite_200.py`, `frontier_trace_curator.py`):
+  200-prompt 5x40 ungameable suite (oracle=1.0, all 5 gaming personas 0.0, 200
+  decon hashes), streaming AntislopBacktracker, exact 3-term Appendix-J FTPO
+  (97.33% slop cut, 0.0 bg drift), 12,288 B orthogonal SycophancySteer / 12,296 B DSTR.
+- Hybrid v2.6 Fact Atlas (`fact_atlas_omniscience.py`, `atlas_bulk_builder.py`, `tfat_atlas.rs`, `kaggle_cpu_atlas_10m_expander.py`):
+  FLX2 mmap lexical sidecar + 160/160 Python<->Rust parity, +13.75 pts net lift,
+  0.00% hallucination, 0.760 ms p50 @ 5.75M / 1.242 ms @ 10M.
+- Surgical WSP & Beyond-Post-Training (`stage4_surgical.py`, `stage5_beyond_posttrain.py`, `stage7_wsp_marathon.py`):
+  L2-tiled float32 paired-dz 4-op router, Hessian 2x2 cross-loop pairs,
+  post-discretization PTO + <=2-trit repair, fail-closed Quad-Gate (8/8 attacks
+  blocked, 0 FPs on 200-trial null), O(M) pack_ternary_2bit, dead-zone-free SR Sigma-Delta.
+- Vision + Adaptive TTT + Eval (`ckpt_c.py`, `kaggle_acc1_p100_data_and_vision_upgrade.py`, `adaptive_ttt_controller.py`, `stage6_eval_scorecard.py`, `ckpt_f.py`):
+  VisionDocumentProjectorV2 (76.46 MB, pre-shuffle DWConv3x3 + Axial 2D-RoPE, 0.0 text diff),
+  K=1..8 TaH2+SFPRM+LED+RLT (-40.3% FLOPs, 0% oscillatory false-halts), Duet-PRM+CGES+E-process (+31.50 pts),
+  Schema v3 BlindPairwiseJudgeHarness + KaggleQuotaLedger + 13-gram/8-gram audit.
 ================================================================================

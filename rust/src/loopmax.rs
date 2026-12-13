@@ -16,11 +16,17 @@
 //!    selects the `maj@n` majority-consensus sequence with mean log-probability tie-breaking.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::model_apex::{argmax_f32, ApexKvCache, KvMemoryStats, LprmWeightPack, PfrtApexModel};
+pub use crate::model_apex::SharedKvPrefixSlab;
 use crate::pfrt_v2_io::PfrtV2File;
 use crate::tfat_atlas::CrlemAuthorityBus;
+
+/// Zero-copy Copy-on-Write (`CoW`) KV cache alias backed by `Arc<SharedKvPrefixSlab>` inside
+/// `ApexKvCache` for prompt-prefix sharing across Best-of-N trajectories.
+pub type CowKvCache = ApexKvCache;
 
 /// Fixed speculative draft window matched to the 8-lane `LoopFold-B8` verifier
 /// (`1 anchor token + 7 drafted tokens = 8 verified lanes`).
@@ -385,7 +391,6 @@ pub fn generate_loopmax(
     atlas: Option<&CrlemAuthorityBus>,
 ) -> LoopMaxRunResult {
     assert!(!prompt.is_empty(), "prompt must contain at least 1 token");
-    let k_draft = cfg.k_draft.max(1).min(model.config.max_loops);
     let k_verify = cfg.k_verify.max(1).min(model.config.max_loops);
     let cap = prompt.len() + max_tokens + 16;
     let mut cache = ApexKvCache::with_capacity(&model.config, cap);
@@ -424,7 +429,31 @@ pub fn generate_loopmax(
         let _ = model.forward_token(tok, &mut cache, k_verify, cfg.adaptive_halt, atlas);
     }
 
-    let mut cur = prompt[prompt.len() - 1];
+    generate_loopmax_from_cache(
+        model,
+        prompt[prompt.len() - 1],
+        max_tokens,
+        cfg,
+        atlas,
+        cache,
+        t0,
+    )
+}
+
+/// Run `LoopMax` starting from an already-prefilled (or zero-copy `CoW`-forked) `ApexKvCache`.
+fn generate_loopmax_from_cache(
+    model: &PfrtApexModel,
+    first_cur: usize,
+    max_tokens: usize,
+    cfg: LoopMaxConfig,
+    atlas: Option<&CrlemAuthorityBus>,
+    mut cache: ApexKvCache,
+    t0: Instant,
+) -> LoopMaxRunResult {
+    let k_draft = cfg.k_draft.max(1).min(model.config.max_loops);
+    let k_verify = cfg.k_verify.max(1).min(model.config.max_loops);
+
+    let mut cur = first_cur;
     let mut generated = Vec::with_capacity(max_tokens);
     let mut draft_steps = 0usize;
     let mut verify_steps = 0usize;
@@ -550,23 +579,38 @@ pub fn generate_loopmax(
 
             cache.truncate(base_pos);
 
-            let batch = [
-                cur,
-                draft_toks[0],
-                draft_toks[1],
-                draft_toks[2],
-                draft_toks[3],
-                draft_toks[4],
-                draft_toks[5],
-                draft_toks[6],
-            ];
-            let batch_logits =
-                model.forward_batch8_loopfold(batch, &mut cache, k_verify, cfg.adaptive_halt, atlas);
+            // When n_active = k_try + 1 <= 2, run 2 serial deep passes instead of padding
+            // 6 wasted lanes through 8-lane LoopFold-B8 (bit-exact 0.00e0 identical logits).
+            let verify_logits: Vec<Vec<f32>> = if k_try <= 1 {
+                let l0 = model.forward_token(cur, &mut cache, k_verify, cfg.adaptive_halt, atlas);
+                let l1 = model.forward_token(
+                    draft_toks[0],
+                    &mut cache,
+                    k_verify,
+                    cfg.adaptive_halt,
+                    atlas,
+                );
+                vec![l0, l1]
+            } else {
+                let batch = [
+                    cur,
+                    draft_toks[0],
+                    draft_toks[1],
+                    draft_toks[2],
+                    draft_toks[3],
+                    draft_toks[4],
+                    draft_toks[5],
+                    draft_toks[6],
+                ];
+                model
+                    .forward_batch8_loopfold(batch, &mut cache, k_verify, cfg.adaptive_halt, atlas)
+                    .to_vec()
+            };
             verify_steps += 1;
 
             let mut target_probs = [0.0f32; LOOPMAX_GAMMA];
             for j in 0..k_try {
-                target_probs[j] = prob_of_token(&batch_logits[j], draft_toks[j]);
+                target_probs[j] = prob_of_token(&verify_logits[j], draft_toks[j]);
             }
 
             let accept_n = chain_aware_accept_len(
@@ -586,7 +630,7 @@ pub fn generate_loopmax(
             }
 
             let next_cur = if generated.len() < max_tokens {
-                let next_tok = argmax_f32(&batch_logits[accept_n]);
+                let next_tok = argmax_f32(&verify_logits[accept_n]);
                 generated.push(next_tok);
                 emitted_this_step += 1;
                 if accept_n == k_try {
@@ -865,10 +909,12 @@ fn sample_top_k_with_log_prob(
     (chosen, lp)
 }
 
-/// Evaluate the exact deep log-probability of a known sequence (used to score candidate 0).
-fn score_sequence_deep(
+/// Evaluate the exact deep log-probability of a known sequence starting from a zero-copy
+/// `Arc<SharedKvPrefixSlab>` prompt prefix (eliminating redundant prompt prefill).
+fn score_sequence_deep_from_prefix(
     model: &PfrtApexModel,
-    prompt: &[usize],
+    prefix_slab: &Arc<SharedKvPrefixSlab>,
+    last_prompt_tok: usize,
     tokens: &[usize],
     k_verify: usize,
     adaptive_halt: bool,
@@ -877,12 +923,8 @@ fn score_sequence_deep(
     if tokens.is_empty() {
         return 0.0;
     }
-    let cap = prompt.len() + tokens.len() + 8;
-    let mut cache = ApexKvCache::with_capacity(&model.config, cap);
-    for &tok in &prompt[..prompt.len() - 1] {
-        let _ = model.forward_token(tok, &mut cache, k_verify, adaptive_halt, atlas);
-    }
-    let mut cur = prompt[prompt.len() - 1];
+    let mut cache = CowKvCache::fork_from_prefix(prefix_slab, tokens.len() + 8);
+    let mut cur = last_prompt_tok;
     let mut sum_lp = 0.0f64;
     for &next_tok in tokens {
         let logits = model.forward_token(cur, &mut cache, k_verify, adaptive_halt, atlas);
@@ -894,9 +936,12 @@ fn score_sequence_deep(
 
 /// Test-time compute scaling driver implementing `maj@n` consensus verification.
 ///
-/// - Candidate `0` uses exact `LoopMax` + `DAS Mature-V` greedy decoding at `k_verify`.
-/// - Candidates `1..n_samples` run seeded top-k sampling at `k_verify` sharing the exact same
-///   deep prefilled KV snapshot (cloned cleanly in `O(prompt_len)` to avoid redundant prefill).
+/// - Prefills `&prompt[..prompt.len() - 1]` **once** into an immutable `Arc<SharedKvPrefixSlab>`.
+/// - Candidate `0` runs exact `LoopMax` + `DAS Mature-V` greedy decoding and deep scoring on
+///   zero-copy `CoW` forks of that shared prefix slab.
+/// - Candidates `1..n_samples` run seeded top-k sampling at `k_verify` on `O(1)` zero-copy
+///   `CoW` forks (`CowKvCache::fork_from_prefix`), eliminating all redundant prompt prefills
+///   and prompt KV copies.
 /// - Winning trajectory is selected by highest majority vote count (`maj@n`), with ties broken
 ///   by highest average sequence log-probability and then lowest candidate index.
 pub fn verify_best_of_n(
@@ -913,7 +958,18 @@ pub fn verify_best_of_n(
 
     let mut candidates = Vec::with_capacity(n);
 
-    // Candidate 0: exact LoopMax greedy trajectory
+    // Single deep prompt prefill frozen into an immutable zero-copy SharedKvPrefixSlab.
+    let prefix_slab: Option<Arc<SharedKvPrefixSlab>> = if max_tokens > 0 {
+        let mut base_cache = ApexKvCache::with_capacity(&model.config, prompt.len());
+        for &tok in &prompt[..prompt.len() - 1] {
+            let _ = model.forward_token(tok, &mut base_cache, k_verify, cfg.adaptive_halt, atlas);
+        }
+        Some(base_cache.freeze_prefix())
+    } else {
+        None
+    };
+
+    // Candidate 0: exact LoopMax greedy trajectory (reusing frozen CoW prefix slab!)
     let lm_cfg = LoopMaxConfig {
         k_draft: cfg.k_draft,
         k_verify,
@@ -922,16 +978,34 @@ pub fn verify_best_of_n(
         chain_aware: false,
         chain_aware_threshold: CHAIN_AWARE_DEFAULT_THRESHOLD,
     };
-    let greedy_run = generate_loopmax(model, prompt, max_tokens, lm_cfg, atlas);
-    let greedy_sum_lp = if n > 1 {
-        score_sequence_deep(
+    let greedy_run = if let Some(ref slab) = prefix_slab {
+        let fork = CowKvCache::fork_from_prefix(slab, max_tokens + LOOPMAX_GAMMA + 16);
+        generate_loopmax_from_cache(
             model,
-            prompt,
-            &greedy_run.tokens,
-            k_verify,
-            cfg.adaptive_halt,
+            prompt[prompt.len() - 1],
+            max_tokens,
+            lm_cfg,
             atlas,
+            fork,
+            Instant::now(),
         )
+    } else {
+        generate_loopmax(model, prompt, max_tokens, lm_cfg, atlas)
+    };
+    let greedy_sum_lp = if n > 1 {
+        if let Some(ref slab) = prefix_slab {
+            score_sequence_deep_from_prefix(
+                model,
+                slab,
+                prompt[prompt.len() - 1],
+                &greedy_run.tokens,
+                k_verify,
+                cfg.adaptive_halt,
+                atlas,
+            )
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
@@ -948,16 +1022,11 @@ pub fn verify_best_of_n(
         is_greedy: true,
     });
 
-    // Shared deep-prefilled prefix cache for sampled candidates 1..n
+    // Zero-copy CoW forked prefix cache for sampled candidates 1..n
     if n > 1 && max_tokens > 0 {
-        let cap = prompt.len() + max_tokens + 8;
-        let mut base_cache = ApexKvCache::with_capacity(&model.config, cap);
-        for &tok in &prompt[..prompt.len() - 1] {
-            let _ = model.forward_token(tok, &mut base_cache, k_verify, cfg.adaptive_halt, atlas);
-        }
-
+        let slab = prefix_slab.as_ref().unwrap();
         for sample_idx in 1..n {
-            let mut cache = base_cache.clone();
+            let mut cache = CowKvCache::fork_from_prefix(slab, max_tokens + 8);
             let mut rng = cfg
                 .seed
                 .wrapping_add((sample_idx as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
@@ -1449,11 +1518,11 @@ where
         }
     };
 
-    let cap = prompt.len() + max_tokens + 8;
-    let mut base_cache = ApexKvCache::with_capacity(&model.config, cap);
+    let mut base_cache = ApexKvCache::with_capacity(&model.config, prompt.len());
     for &tok in &prompt[..prompt.len() - 1] {
         let _ = model.forward_token(tok, &mut base_cache, k_verify, cfg.adaptive_halt, atlas);
     }
+    let prefix_slab = base_cache.freeze_prefix();
 
     let mut candidates = Vec::with_capacity(n);
     let mut total_lprm_us = 0.0f64;
@@ -1461,7 +1530,7 @@ where
 
     for sample_idx in 0..n {
         let is_greedy = sample_idx == 0;
-        let mut cache = base_cache.clone();
+        let mut cache = CowKvCache::fork_from_prefix(&prefix_slab, max_tokens + 8);
         let mut rng = cfg
             .seed
             .wrapping_add((sample_idx as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
@@ -1839,5 +1908,52 @@ mod tests {
             "sandbox-passing candidate 2 (3.0x bonus vs 0.05x fail) must win PRM-weighted rerank"
         );
         assert!(res.candidates[2].combined_weight > res.candidates[0].combined_weight);
+    }
+
+    #[test]
+    fn test_wave2_cow_kv_prefix_fork_and_best_of_n_zero_copy_parity() {
+        let model = PfrtApexModel::new_smoke(2026);
+        let prompt = [5usize, 14, 27, 39, 51, 63, 77];
+
+        // 1. Verify verify_best_of_n candidate 0 matches standalone LoopMax & serial greedy bit-for-bit
+        let bon = verify_best_of_n(
+            &model,
+            &prompt,
+            8,
+            BestOfNConfig {
+                n_samples: 4,
+                k_draft: 1,
+                k_verify: 4,
+                adaptive_halt: false,
+                use_mature_v_prefix: true,
+                temperature: 0.75,
+                top_k: 8,
+                seed: 999,
+            },
+            None,
+        );
+        let (serial_toks, _) = generate_serial_deep(&model, &prompt, 8, 4, false, None);
+        assert_eq!(bon.candidates.len(), 4);
+        assert_eq!(
+            bon.candidates[0].tokens, serial_toks,
+            "CoW-forked verify_best_of_n candidate 0 must match serial deep greedy bit-for-bit"
+        );
+        assert!(bon.candidates[0].mean_log_prob.is_finite());
+
+        // 2. Verify fork_cow produces zero-copy sibling sharing identical prefix slab
+        let mut c0 = ApexKvCache::with_capacity(&model.config, 16);
+        for &tok in &prompt[..prompt.len() - 1] {
+            let _ = model.forward_token(tok, &mut c0, 4, false, None);
+        }
+        let mut c1 = c0.fork_cow(16);
+        assert_eq!(c0.prefix_len(), prompt.len() - 1);
+        assert_eq!(c1.prefix_len(), prompt.len() - 1);
+        assert!(Arc::ptr_eq(
+            c0.shared_prefix().unwrap(),
+            c1.shared_prefix().unwrap()
+        ));
+        let l0 = model.forward_token(prompt[prompt.len() - 1], &mut c0, 4, false, None);
+        let l1 = model.forward_token(prompt[prompt.len() - 1], &mut c1, 4, false, None);
+        assert_eq!(l0, l1);
     }
 }

@@ -19,15 +19,17 @@
 //! - Single-token (`forward_token`) AND 8-lane batched (`forward_batch8_loopfold`) achieving literal `0.00e0` max diff!
 
 use std::path::Path;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use crate::pfrt_v2_io::{ApexConfig, PfrtV2Dtype, PfrtV2Error, PfrtV2File, PfrtV2Writer};
 use crate::simd_v2::{
-    apply_lp_dst_gain_avx2, apply_sccbb_sign_out_avx2, bitcos_loopfold_b8_matvec, bitcos_matvec,
-    i2s_matvec_f32, loopfold_b8_matvec, matvec8_f32, q4_g256_embed_row, q4_g256_matvec,
-    q6_g256_matvec, rmsnorm_into, silu_mul_into, softmax_inplace, DtrResidualPatch, PackedBitcos,
-    PackedI2S, PackedQ4G256, PackedQ6G256, ResidualQuantKv, ScCbbBank, ScCbbTriple,
+    apply_lp_dst_gain_avx2, apply_sccbb_sign_out_avx2, bitcos_loopfold_b8_matvec_fused,
+    bitcos_matvec, i2s_matvec_f32, loopfold_b8_matvec_fused, matvec8_f32, q4_g256_embed_row,
+    q4_g256_matvec, q6_g256_matvec, rmsnorm_into, silu_mul_into, softmax_inplace,
+    DtrResidualPatch, PackedBitcos, PackedI2S, PackedQ4G256, PackedQ6G256, ResidualQuantKv,
+    ScCbbBank, ScCbbTriple,
 };
 use crate::tfat_atlas::{AtlasQueryResult, CrlemAuthorityBus};
 
@@ -204,54 +206,16 @@ impl ApexLinear {
         lp_dst_gains: Option<[&[f32]; 8]>,
         outs: [&mut [f32]; 8],
     ) {
-        match self {
-            ApexLinear::Bitcos(w) => {
-                bitcos_loopfold_b8_matvec(
-                    w,
-                    xs,
-                    in_bank,
-                    in_phases,
-                    out_bank,
-                    out_phases,
-                    lp_dst_gains,
-                    outs,
-                );
-            }
-            ApexLinear::I2S { packed, row_ratios } => {
-                let [o0, o1, o2, o3, o4, o5, o6, o7] = outs;
-                loopfold_b8_matvec(
-                    packed,
-                    xs,
-                    in_bank,
-                    in_phases,
-                    out_bank,
-                    out_phases,
-                    [
-                        &mut *o0, &mut *o1, &mut *o2, &mut *o3, &mut *o4, &mut *o5, &mut *o6,
-                        &mut *o7,
-                    ],
-                );
-                let mut lanes: [&mut [f32]; 8] = [o0, o1, o2, o3, o4, o5, o6, o7];
-                if let Some(ref ratios) = row_ratios {
-                    for lane in lanes.iter_mut() {
-                        apply_lp_dst_gain_avx2(lane, ratios);
-                    }
-                }
-                if let Some(gains) = lp_dst_gains {
-                    for (l, lane) in lanes.iter_mut().enumerate() {
-                        apply_lp_dst_gain_avx2(lane, gains[l]);
-                    }
-                }
-            }
-            ApexLinear::Q4(_) => {
-                for l in 0..8 {
-                    let t_in = in_bank.map(|b| b.triple_for_phase(in_phases[l]));
-                    let t_out = out_bank.map(|b| b.triple_for_phase(out_phases[l]));
-                    let g = lp_dst_gains.map(|gs| gs[l]);
-                    self.matvec(xs[l], t_in.as_ref(), t_out.as_ref(), g, outs[l]);
-                }
-            }
-        }
+        self.matvec_batch8_with_dtr(
+            xs,
+            in_bank,
+            in_phases,
+            out_bank,
+            out_phases,
+            lp_dst_gains,
+            None,
+            outs,
+        );
     }
 
     /// Single-token matvec with optional `DTR-1%` Salient-1% Dual-Trit Residual accumulation.
@@ -270,7 +234,8 @@ impl ApexLinear {
         }
     }
 
-    /// 8-lane loop-folded matvec with optional `DTR-1%` residual preserving literal `0.00e0` parity.
+    /// 8-lane loop-folded matvec with optional `DTR-1%` residual preserving literal `0.00e0` parity
+    /// via single-pass fused AVX2 `LoopFold-B8` + `DTR-1%` + `SC-CBB` + `LP-DST` kernels.
     #[allow(clippy::too_many_arguments)]
     pub fn matvec_batch8_with_dtr(
         &self,
@@ -283,28 +248,42 @@ impl ApexLinear {
         dtr: Option<&DtrResidualPatch>,
         outs: [&mut [f32]; 8],
     ) {
-        let [o0, o1, o2, o3, o4, o5, o6, o7] = outs;
-        self.matvec_batch8(
-            xs,
-            in_bank,
-            in_phases,
-            out_bank,
-            out_phases,
-            lp_dst_gains,
-            [
-                &mut *o0, &mut *o1, &mut *o2, &mut *o3, &mut *o4, &mut *o5, &mut *o6, &mut *o7,
-            ],
-        );
-        if let Some(patch) = dtr {
-            patch.add_dtr_residual_batch8_transformed_into(
-                xs,
-                in_bank,
-                in_phases,
-                out_bank,
-                out_phases,
-                lp_dst_gains,
-                [o0, o1, o2, o3, o4, o5, o6, o7],
-            );
+        match self {
+            ApexLinear::Bitcos(w) => {
+                bitcos_loopfold_b8_matvec_fused(
+                    w,
+                    xs,
+                    in_bank,
+                    in_phases,
+                    out_bank,
+                    out_phases,
+                    lp_dst_gains,
+                    dtr,
+                    outs,
+                );
+            }
+            ApexLinear::I2S { packed, row_ratios } => {
+                loopfold_b8_matvec_fused(
+                    packed,
+                    xs,
+                    in_bank,
+                    in_phases,
+                    out_bank,
+                    out_phases,
+                    row_ratios.as_deref(),
+                    lp_dst_gains,
+                    dtr,
+                    outs,
+                );
+            }
+            ApexLinear::Q4(_) => {
+                for l in 0..8 {
+                    let t_in = in_bank.map(|b| b.triple_for_phase(in_phases[l]));
+                    let t_out = out_bank.map(|b| b.triple_for_phase(out_phases[l]));
+                    let g = lp_dst_gains.map(|gs| gs[l]);
+                    self.matvec_with_dtr(xs[l], t_in.as_ref(), t_out.as_ref(), g, dtr, outs[l]);
+                }
+            }
         }
     }
 }
@@ -1192,7 +1171,47 @@ pub struct KvMemoryStats {
     pub savings_vs_naive_fp16: f64,
 }
 
-/// Zero-Growth `ResidualQuant` + `Mature-V` Loop KV Cache with `O(1)` rollback (`truncate`).
+/// Immutable shared prompt KV prefix slab for zero-copy Copy-on-Write (`CoW`) forking
+/// across Best-of-N (`verify_best_of_n` / `verify_best_of_n_prm`) trajectories.
+#[derive(Clone, Debug)]
+pub struct SharedKvPrefixSlab {
+    pub num_layers: usize,
+    pub kv_dim: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub prefix_len: usize,
+    pass0_rq_k: Vec<Vec<ResidualQuantKv>>,
+    pass0_rq_v: Vec<Vec<ResidualQuantKv>>,
+    pass0_k_deq: Vec<Vec<f32>>,
+    pass0_v_deq: Vec<Vec<f32>>,
+    mature_k: Vec<Vec<f32>>,
+    mature_v: Vec<Vec<f32>>,
+}
+
+impl SharedKvPrefixSlab {
+    #[inline]
+    pub fn prefix_len(&self) -> usize {
+        self.prefix_len
+    }
+
+    /// Approximate RAM footprint of this shared prefix slab in bytes.
+    pub fn approx_ram_bytes(&self) -> usize {
+        let mut rq = 0usize;
+        for l in 0..self.num_layers {
+            for blk in &self.pass0_rq_k[l] {
+                rq += blk.bytes_used();
+            }
+            for blk in &self.pass0_rq_v[l] {
+                rq += blk.bytes_used();
+            }
+        }
+        let dense_f32 = 4 * self.num_layers * self.prefix_len * self.kv_dim * 4;
+        rq + dense_f32
+    }
+}
+
+/// Zero-Growth `ResidualQuant` + `Mature-V` Loop KV Cache with `O(1)` rollback (`truncate`)
+/// and zero-copy `Arc<SharedKvPrefixSlab>` Copy-on-Write (`CoW`) prefix sharing.
 ///
 /// Memory is strictly `O(num_layers * seq_len * kv_dim)` — `O(1)` in loop depth `K`!
 /// - Pass 0 (`p == 0`): stored as Hadamard-rotated 2-bit `ResidualQuantKv` (`compress_two_stage`),
@@ -1201,6 +1220,8 @@ pub struct KvMemoryStats {
 /// - Pass `p >= 2`: **Zero KV growth** — reuses `Mature-V` directly across all subsequent passes!
 /// - `LoopMax` `DAS Mature-V`: shallow `k_draft = 1` draft tokens attend over the already-populated
 ///   Pass-2 `Mature-V` prefix and roll back in `O(1)` via `truncate(base_pos)`.
+/// - `CoW` Prefix Forking: `freeze_prefix()` + `fork_from_prefix()` share `[0..prefix_len)` in
+///   `O(1)` (`Arc::clone`) with zero prompt KV duplication; local buffers store only suffix tokens.
 #[derive(Clone, Debug)]
 pub struct ApexKvCache {
     pub num_layers: usize,
@@ -1208,13 +1229,17 @@ pub struct ApexKvCache {
     pub n_kv_heads: usize,
     pub head_dim: usize,
     pub seq_len: usize,
-    /// Pass-0 compressed `ResidualQuantKv` per `[layer][pos * n_kv_heads + h]`
+    /// Optional immutable shared prefix covering positions `[0..prefix_len)`.
+    prefix: Option<Arc<SharedKvPrefixSlab>>,
+    /// Number of positions owned by `prefix` (`0` when unforked).
+    prefix_len: usize,
+    /// Pass-0 compressed `ResidualQuantKv` per `[layer][(pos - prefix_len) * n_kv_heads + h]`
     pass0_rq_k: Vec<Vec<ResidualQuantKv>>,
     pass0_rq_v: Vec<Vec<ResidualQuantKv>>,
-    /// Contiguous reconstructed Pass-0 K/V `[seq_len * kv_dim]` (exact output of `ResidualQuantKv`)
+    /// Contiguous reconstructed Pass-0 K/V for suffix `[(seq_len - prefix_len) * kv_dim]`
     pass0_k_deq: Vec<Vec<f32>>,
     pass0_v_deq: Vec<Vec<f32>>,
-    /// Authoritative Pass-2 `Mature-K` / `Mature-V` anchor `[seq_len * kv_dim]`
+    /// Authoritative Pass-2 `Mature-K` / `Mature-V` anchor for suffix `[(seq_len - prefix_len) * kv_dim]`
     mature_k: Vec<Vec<f32>>,
     mature_v: Vec<Vec<f32>>,
 }
@@ -1228,6 +1253,8 @@ impl ApexKvCache {
             n_kv_heads: config.num_key_value_heads,
             head_dim: config.head_dim,
             seq_len: 0,
+            prefix: None,
+            prefix_len: 0,
             pass0_rq_k: vec![Vec::new(); n],
             pass0_rq_v: vec![Vec::new(); n],
             pass0_k_deq: vec![Vec::new(); n],
@@ -1261,6 +1288,8 @@ impl ApexKvCache {
             n_kv_heads: n_kv,
             head_dim: config.head_dim,
             seq_len: 0,
+            prefix: None,
+            prefix_len: 0,
             pass0_rq_k,
             pass0_rq_v,
             pass0_k_deq,
@@ -1275,18 +1304,216 @@ impl ApexKvCache {
         self.seq_len
     }
 
+    #[inline]
+    pub fn prefix_len(&self) -> usize {
+        self.prefix_len
+    }
+
+    #[inline]
+    pub fn shared_prefix(&self) -> Option<&Arc<SharedKvPrefixSlab>> {
+        self.prefix.as_ref()
+    }
+
+    /// Freeze this KV cache into an immutable `Arc<SharedKvPrefixSlab>` in `O(1)` (zero copy when
+    /// unforked) for zero-copy `CoW` branching across Best-of-N trajectories.
+    pub fn freeze_prefix(mut self) -> Arc<SharedKvPrefixSlab> {
+        if self.prefix.is_some() && self.seq_len == self.prefix_len {
+            return self.prefix.take().unwrap();
+        }
+        if self.prefix.is_some() {
+            self.materialize_prefix_copy();
+        }
+        let kv_exact = self.seq_len * self.kv_dim;
+        let rq_exact = self.seq_len * self.n_kv_heads;
+        for l in 0..self.num_layers {
+            self.pass0_rq_k[l].truncate(rq_exact);
+            self.pass0_rq_v[l].truncate(rq_exact);
+            self.pass0_k_deq[l].truncate(kv_exact);
+            self.pass0_v_deq[l].truncate(kv_exact);
+            self.mature_k[l].truncate(kv_exact);
+            self.mature_v[l].truncate(kv_exact);
+        }
+        Arc::new(SharedKvPrefixSlab {
+            num_layers: self.num_layers,
+            kv_dim: self.kv_dim,
+            n_kv_heads: self.n_kv_heads,
+            head_dim: self.head_dim,
+            prefix_len: self.seq_len,
+            pass0_rq_k: self.pass0_rq_k,
+            pass0_rq_v: self.pass0_rq_v,
+            pass0_k_deq: self.pass0_k_deq,
+            pass0_v_deq: self.pass0_v_deq,
+            mature_k: self.mature_k,
+            mature_v: self.mature_v,
+        })
+    }
+
+    /// Create an `O(1)` zero-copy `CoW` KV cache sharing `slab` for `[0..slab.prefix_len)`
+    /// and allocating only small local suffix buffers for `suffix_capacity` newly generated tokens.
+    pub fn fork_from_prefix(slab: &Arc<SharedKvPrefixSlab>, suffix_capacity: usize) -> Self {
+        let n = slab.num_layers;
+        let kv_dim = slab.kv_dim;
+        let n_kv = slab.n_kv_heads;
+        let mut pass0_rq_k = Vec::with_capacity(n);
+        let mut pass0_rq_v = Vec::with_capacity(n);
+        let mut pass0_k_deq = Vec::with_capacity(n);
+        let mut pass0_v_deq = Vec::with_capacity(n);
+        let mut mature_k = Vec::with_capacity(n);
+        let mut mature_v = Vec::with_capacity(n);
+        for _ in 0..n {
+            pass0_rq_k.push(Vec::with_capacity(suffix_capacity * n_kv));
+            pass0_rq_v.push(Vec::with_capacity(suffix_capacity * n_kv));
+            pass0_k_deq.push(Vec::with_capacity(suffix_capacity * kv_dim));
+            pass0_v_deq.push(Vec::with_capacity(suffix_capacity * kv_dim));
+            mature_k.push(Vec::with_capacity(suffix_capacity * kv_dim));
+            mature_v.push(Vec::with_capacity(suffix_capacity * kv_dim));
+        }
+        Self {
+            num_layers: n,
+            kv_dim,
+            n_kv_heads: n_kv,
+            head_dim: slab.head_dim,
+            seq_len: slab.prefix_len,
+            prefix: Some(Arc::clone(slab)),
+            prefix_len: slab.prefix_len,
+            pass0_rq_k,
+            pass0_rq_v,
+            pass0_k_deq,
+            pass0_v_deq,
+            mature_k,
+            mature_v,
+        }
+    }
+
+    /// Promote `self`'s current contents into a shared `Arc<SharedKvPrefixSlab>` in-place and
+    /// return a zero-copy `CoW` sibling fork sharing `[0..self.seq_len)`.
+    pub fn fork_cow(&mut self, suffix_capacity: usize) -> Self {
+        if let Some(ref slab) = self.prefix {
+            if self.seq_len == self.prefix_len {
+                return Self::fork_from_prefix(slab, suffix_capacity);
+            }
+        }
+        if self.prefix.is_some() {
+            self.materialize_prefix_copy();
+        }
+        let n = self.num_layers;
+        let kv_exact = self.seq_len * self.kv_dim;
+        let rq_exact = self.seq_len * self.n_kv_heads;
+        for l in 0..n {
+            self.pass0_rq_k[l].truncate(rq_exact);
+            self.pass0_rq_v[l].truncate(rq_exact);
+            self.pass0_k_deq[l].truncate(kv_exact);
+            self.pass0_v_deq[l].truncate(kv_exact);
+            self.mature_k[l].truncate(kv_exact);
+            self.mature_v[l].truncate(kv_exact);
+        }
+        let mut empty_rq_k = Vec::with_capacity(n);
+        let mut empty_rq_v = Vec::with_capacity(n);
+        let mut empty_k_deq = Vec::with_capacity(n);
+        let mut empty_v_deq = Vec::with_capacity(n);
+        let mut empty_mk = Vec::with_capacity(n);
+        let mut empty_mv = Vec::with_capacity(n);
+        for _ in 0..n {
+            empty_rq_k.push(Vec::with_capacity(suffix_capacity * self.n_kv_heads));
+            empty_rq_v.push(Vec::with_capacity(suffix_capacity * self.n_kv_heads));
+            empty_k_deq.push(Vec::with_capacity(suffix_capacity * self.kv_dim));
+            empty_v_deq.push(Vec::with_capacity(suffix_capacity * self.kv_dim));
+            empty_mk.push(Vec::with_capacity(suffix_capacity * self.kv_dim));
+            empty_mv.push(Vec::with_capacity(suffix_capacity * self.kv_dim));
+        }
+        let slab = Arc::new(SharedKvPrefixSlab {
+            num_layers: n,
+            kv_dim: self.kv_dim,
+            n_kv_heads: self.n_kv_heads,
+            head_dim: self.head_dim,
+            prefix_len: self.seq_len,
+            pass0_rq_k: std::mem::replace(&mut self.pass0_rq_k, empty_rq_k),
+            pass0_rq_v: std::mem::replace(&mut self.pass0_rq_v, empty_rq_v),
+            pass0_k_deq: std::mem::replace(&mut self.pass0_k_deq, empty_k_deq),
+            pass0_v_deq: std::mem::replace(&mut self.pass0_v_deq, empty_v_deq),
+            mature_k: std::mem::replace(&mut self.mature_k, empty_mk),
+            mature_v: std::mem::replace(&mut self.mature_v, empty_mv),
+        });
+        self.prefix_len = slab.prefix_len;
+        self.prefix = Some(Arc::clone(&slab));
+        Self::fork_from_prefix(&slab, suffix_capacity)
+    }
+
+    /// Copy-on-Write materialization triggered ONLY if a caller mutates or truncates inside the
+    /// immutable shared prefix (`pos < prefix_len`).
+    fn materialize_prefix_copy(&mut self) {
+        let slab = match self.prefix.take() {
+            Some(s) => s,
+            None => return,
+        };
+        let p_len = self.prefix_len;
+        let p_kv = p_len * self.kv_dim;
+        let p_rq = p_len * self.n_kv_heads;
+        for l in 0..self.num_layers {
+            let mut rq_k = Vec::with_capacity(p_rq + self.pass0_rq_k[l].len());
+            rq_k.extend_from_slice(&slab.pass0_rq_k[l][..p_rq]);
+            rq_k.append(&mut self.pass0_rq_k[l]);
+            self.pass0_rq_k[l] = rq_k;
+
+            let mut rq_v = Vec::with_capacity(p_rq + self.pass0_rq_v[l].len());
+            rq_v.extend_from_slice(&slab.pass0_rq_v[l][..p_rq]);
+            rq_v.append(&mut self.pass0_rq_v[l]);
+            self.pass0_rq_v[l] = rq_v;
+
+            let mut k_deq = Vec::with_capacity(p_kv + self.pass0_k_deq[l].len());
+            k_deq.extend_from_slice(&slab.pass0_k_deq[l][..p_kv]);
+            k_deq.append(&mut self.pass0_k_deq[l]);
+            self.pass0_k_deq[l] = k_deq;
+
+            let mut v_deq = Vec::with_capacity(p_kv + self.pass0_v_deq[l].len());
+            v_deq.extend_from_slice(&slab.pass0_v_deq[l][..p_kv]);
+            v_deq.append(&mut self.pass0_v_deq[l]);
+            self.pass0_v_deq[l] = v_deq;
+
+            let mut mk = Vec::with_capacity(p_kv + self.mature_k[l].len());
+            mk.extend_from_slice(&slab.mature_k[l][..p_kv]);
+            mk.append(&mut self.mature_k[l]);
+            self.mature_k[l] = mk;
+
+            let mut mv = Vec::with_capacity(p_kv + self.mature_v[l].len());
+            mv.extend_from_slice(&slab.mature_v[l][..p_kv]);
+            mv.append(&mut self.mature_v[l]);
+            self.mature_v[l] = mv;
+        }
+        self.prefix_len = 0;
+    }
+
     pub fn clear(&mut self) {
         self.truncate(0);
     }
 
     /// `O(1)` KV rollback for `LoopMax` draft rewind and mismatch recovery.
+    /// Truncations at or above `prefix_len` leave the shared `Arc<SharedKvPrefixSlab>` untouched.
     pub fn truncate(&mut self, new_len: usize) {
         if new_len >= self.seq_len {
             return;
         }
+        if new_len == 0 {
+            self.prefix = None;
+            self.prefix_len = 0;
+            self.seq_len = 0;
+            for l in 0..self.num_layers {
+                self.pass0_rq_k[l].clear();
+                self.pass0_rq_v[l].clear();
+                self.pass0_k_deq[l].clear();
+                self.pass0_v_deq[l].clear();
+                self.mature_k[l].clear();
+                self.mature_v[l].clear();
+            }
+            return;
+        }
+        if new_len < self.prefix_len {
+            self.materialize_prefix_copy();
+        }
         self.seq_len = new_len;
-        let kv_trunc = new_len * self.kv_dim;
-        let rq_trunc = new_len * self.n_kv_heads;
+        let local_len = new_len - self.prefix_len;
+        let kv_trunc = local_len * self.kv_dim;
+        let rq_trunc = local_len * self.n_kv_heads;
         for l in 0..self.num_layers {
             self.pass0_rq_k[l].truncate(rq_trunc);
             self.pass0_rq_v[l].truncate(rq_trunc);
@@ -1300,7 +1527,11 @@ impl ApexKvCache {
     /// Compress and write Pass-0 K/V into `ResidualQuantKv` (Hadamard-rotated 2-bit INT2 residuals)
     /// and populate the reconstructed Pass-0 read-through buffer + fallback Mature slot.
     fn write_pass0_slot(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) {
-        let kv_end = (pos + 1) * self.kv_dim;
+        if pos < self.prefix_len {
+            self.materialize_prefix_copy();
+        }
+        let local_pos = pos - self.prefix_len;
+        let kv_end = (local_pos + 1) * self.kv_dim;
         if self.pass0_k_deq[layer].len() < kv_end {
             self.pass0_k_deq[layer].resize(kv_end, 0.0);
             self.pass0_v_deq[layer].resize(kv_end, 0.0);
@@ -1308,11 +1539,11 @@ impl ApexKvCache {
             self.mature_v[layer].resize(kv_end, 0.0);
         }
 
-        let rq_base = pos * self.n_kv_heads;
+        let rq_base = local_pos * self.n_kv_heads;
         let rq_end = rq_base + self.n_kv_heads;
-        let kv_base = pos * self.kv_dim;
+        let kv_base = local_pos * self.kv_dim;
 
-        // Ensure RQ vec length accommodates `pos`
+        // Ensure RQ vec length accommodates `local_pos`
         if self.pass0_rq_k[layer].len() < rq_base {
             // Fill any gap (should not occur in contiguous causal progression)
             let zero_head = vec![0.0f32; self.head_dim];
@@ -1364,44 +1595,83 @@ impl ApexKvCache {
     /// Write authoritative Pass-2 `Mature-K` and `Mature-V` anchors (zero growth for `p >= 2`).
     #[inline]
     fn write_mature_slot(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) {
-        let kv_end = (pos + 1) * self.kv_dim;
+        if pos < self.prefix_len {
+            self.materialize_prefix_copy();
+        }
+        let local_pos = pos - self.prefix_len;
+        let kv_end = (local_pos + 1) * self.kv_dim;
         if self.mature_k[layer].len() < kv_end {
             self.mature_k[layer].resize(kv_end, 0.0);
             self.mature_v[layer].resize(kv_end, 0.0);
         }
-        let off = pos * self.kv_dim;
+        let off = local_pos * self.kv_dim;
         self.mature_k[layer][off..off + self.kv_dim].copy_from_slice(k);
         self.mature_v[layer][off..off + self.kv_dim].copy_from_slice(v);
     }
 
     #[inline]
     fn pass0_key_at(&self, layer: usize, pos: usize) -> &[f32] {
-        let off = pos * self.kv_dim;
-        &self.pass0_k_deq[layer][off..off + self.kv_dim]
+        if pos < self.prefix_len {
+            let off = pos * self.kv_dim;
+            let slab = self.prefix.as_ref().unwrap();
+            &slab.pass0_k_deq[layer][off..off + self.kv_dim]
+        } else {
+            let off = (pos - self.prefix_len) * self.kv_dim;
+            &self.pass0_k_deq[layer][off..off + self.kv_dim]
+        }
     }
 
     #[inline]
     fn pass0_value_at(&self, layer: usize, pos: usize) -> &[f32] {
-        let off = pos * self.kv_dim;
-        &self.pass0_v_deq[layer][off..off + self.kv_dim]
+        if pos < self.prefix_len {
+            let off = pos * self.kv_dim;
+            let slab = self.prefix.as_ref().unwrap();
+            &slab.pass0_v_deq[layer][off..off + self.kv_dim]
+        } else {
+            let off = (pos - self.prefix_len) * self.kv_dim;
+            &self.pass0_v_deq[layer][off..off + self.kv_dim]
+        }
     }
 
     #[inline]
     fn mature_key_at(&self, layer: usize, pos: usize) -> &[f32] {
-        let off = pos * self.kv_dim;
-        &self.mature_k[layer][off..off + self.kv_dim]
+        if pos < self.prefix_len {
+            let off = pos * self.kv_dim;
+            let slab = self.prefix.as_ref().unwrap();
+            &slab.mature_k[layer][off..off + self.kv_dim]
+        } else {
+            let off = (pos - self.prefix_len) * self.kv_dim;
+            &self.mature_k[layer][off..off + self.kv_dim]
+        }
     }
 
     #[inline]
     fn mature_value_at(&self, layer: usize, pos: usize) -> &[f32] {
-        let off = pos * self.kv_dim;
-        &self.mature_v[layer][off..off + self.kv_dim]
+        if pos < self.prefix_len {
+            let off = pos * self.kv_dim;
+            let slab = self.prefix.as_ref().unwrap();
+            &slab.mature_v[layer][off..off + self.kv_dim]
+        } else {
+            let off = (pos - self.prefix_len) * self.kv_dim;
+            &self.mature_v[layer][off..off + self.kv_dim]
+        }
     }
 
     /// Compute Zero-Growth KV memory accounting vs naive per-loop FP16 KV storage.
     pub fn memory_stats(&self, k_loops: usize) -> KvMemoryStats {
         let k_eff = k_loops.max(1);
         let mut rq_bytes = 0usize;
+        if let Some(ref slab) = self.prefix {
+            let p_rq = self.prefix_len * self.n_kv_heads;
+            for l in 0..self.num_layers {
+                for blk in &slab.pass0_rq_k[l][..p_rq.min(slab.pass0_rq_k[l].len())] {
+                    rq_bytes += blk.bytes_used();
+                }
+                for blk in &slab.pass0_rq_v[l][..p_rq.min(slab.pass0_rq_v[l].len())] {
+                    rq_bytes += blk.bytes_used();
+                }
+            }
+        }
         for l in 0..self.num_layers {
             for blk in &self.pass0_rq_k[l] {
                 rq_bytes += blk.bytes_used();
@@ -3933,9 +4203,17 @@ fn write_dtr_patch_opt(
     if let Some(patch) = patch_opt {
         let n_sal = patch.salient_cols.len();
         let cols_f32: Vec<f32> = patch.salient_cols.iter().map(|&c| c as f32).collect();
-        let q2_f32: Vec<f32> = patch.q2_trits.iter().map(|&q| q as f32).collect();
+        let q2_i2s = patch.to_i2s_padded();
         writer.add_f32(format!("{}.dtr_cols", prefix), vec![n_sal], &cols_f32)?;
-        writer.add_f32(format!("{}.dtr_q2", prefix), vec![patch.rows, n_sal], &q2_f32)?;
+        writer.add_i2s_with_meta(
+            format!("{}.dtr_q2", prefix),
+            q2_i2s.rows(),
+            q2_i2s.cols(),
+            q2_i2s.scale(),
+            q2_i2s.raw_bytes(),
+            true,
+            Some([patch.rows, n_sal]),
+        )?;
         writer.add_f32(format!("{}.dtr_s2", prefix), vec![patch.rows], &patch.s2_scales)?;
     }
     Ok(())
@@ -3953,7 +4231,7 @@ fn load_xhc_opt(
     let mix_logits = pfrt.get_f32("xhc.mix_logits")?;
     let router_w = pfrt.get_f32("xhc.router_w")?;
     let attnres_q = pfrt.get_f32("xhc.attnres_q")?;
-    let k_active = XHC_DEFAULT_K_ACTIVE.min(n_streams).max(1);
+    let k_active = pfrt.config.xhc_k_active.min(n_streams).max(1);
     let xhc = XhcFlashBlockAttnRes::from_parts(
         hidden_size,
         n_streams,
@@ -4328,5 +4606,82 @@ mod tests {
         );
         assert_eq!(run.tokens.len(), 6);
         assert_eq!(run.continuous_steps + run.snapped_steps, 6);
+    }
+
+    #[test]
+    fn test_wave2_dtr_i2s_pfrt_v25_roundtrip_and_cow_kv_prefix_parity() {
+        // 1. Verify Rust .pfrt v2.5 export emits dtr_q2 as compact I2_S (not bloated F32)
+        //    with pure_trits=true + logical_shape, and reloads with literal 0.00e0 parity.
+        let mut model = PfrtApexModel::new_smoke(777);
+        let h = model.config.hidden_size;
+        let q_dim = model.config.q_dim();
+        let mut rng = SplitMix64::new(0xD712_2026);
+        let w_f32: Vec<f32> = (0..q_dim * h).map(|_| rng.next_f32_sym()).collect();
+        let (bc, patch) = DtrResidualPatch::quantize_from_f32(&w_f32, q_dim, h, None, 0.05, 8);
+        let n_sal = patch.num_salient_cols();
+        model.layers[0].q_proj = ApexLinear::Bitcos(bc);
+        model.layers[0].dtr.q_proj = Some(patch);
+
+        let bytes = model.to_pfrt_v2_bytes().expect("serialize v2.5 with DTR I2_S");
+        let parsed = PfrtV2File::from_bytes(&bytes).expect("parse v2.5 with DTR I2_S");
+        let desc = parsed
+            .get_desc("layers.0.self_attn.q_proj.dtr_q2")
+            .expect("dtr_q2 tensor present");
+        assert_eq!(desc.dtype, PfrtV2Dtype::I2S, "dtr_q2 must be exported as I2_S, not F32");
+        assert_eq!(desc.shape[0], q_dim);
+        assert_eq!(desc.shape[1] % 128, 0);
+        assert!(desc.shape[1] >= n_sal);
+
+        let reloaded = PfrtApexModel::from_pfrt_v2(&parsed).expect("reload v2.5 with DTR I2_S");
+        assert_eq!(
+            reloaded.layers[0].dtr.q_proj.as_ref().unwrap().q2_trits,
+            model.layers[0].dtr.q_proj.as_ref().unwrap().q2_trits
+        );
+
+        // 2. Verify zero-copy CoW KV prefix forking (freeze_prefix + fork_from_prefix + fork_cow +
+        //    O(1) suffix truncate + prefix-crossing CoW truncate) has literal 0.00e0 logit parity.
+        let prompt = [3usize, 11, 29, 41, 53, 67];
+        let mut base = ApexKvCache::with_capacity(&reloaded.config, 32);
+        for &tok in &prompt[..prompt.len() - 1] {
+            let _ = reloaded.forward_token(tok, &mut base, 4, false, None);
+        }
+        let deep_clone_cache = base.clone();
+        let slab = base.freeze_prefix();
+        assert_eq!(slab.prefix_len(), prompt.len() - 1);
+
+        let mut forked_a = ApexKvCache::fork_from_prefix(&slab, 16);
+        let mut forked_b = ApexKvCache::fork_from_prefix(&slab, 16);
+        let mut clone_a = deep_clone_cache.clone();
+        let mut clone_b = deep_clone_cache;
+
+        // Diverging trajectories A and B share `slab` with zero interference
+        let traj_a = [prompt[prompt.len() - 1], 7, 13, 19];
+        let traj_b = [prompt[prompt.len() - 1], 88, 99, 107];
+        for i in 0..traj_a.len() {
+            let la_cow = reloaded.forward_token(traj_a[i], &mut forked_a, 4, false, None);
+            let la_ref = reloaded.forward_token(traj_a[i], &mut clone_a, 4, false, None);
+            assert_eq!(la_cow, la_ref, "CoW branch A parity mismatch at step {}", i);
+
+            let lb_cow = reloaded.forward_token(traj_b[i], &mut forked_b, 4, false, None);
+            let lb_ref = reloaded.forward_token(traj_b[i], &mut clone_b, 4, false, None);
+            assert_eq!(lb_cow, lb_ref, "CoW branch B parity mismatch at step {}", i);
+        }
+        assert_eq!(forked_a.memory_stats(4).total_apex_kv_bytes, clone_a.memory_stats(4).total_apex_kv_bytes);
+
+        // O(1) rollback within suffix keeps shared prefix intact
+        forked_a.truncate(slab.prefix_len() + 1);
+        clone_a.truncate(slab.prefix_len() + 1);
+        assert!(forked_a.shared_prefix().is_some());
+        let after_trunc_cow = reloaded.forward_token(45, &mut forked_a, 4, false, None);
+        let after_trunc_ref = reloaded.forward_token(45, &mut clone_a, 4, false, None);
+        assert_eq!(after_trunc_cow, after_trunc_ref);
+
+        // CoW materialization when truncating into prefix still matches deep clone bit-for-bit
+        forked_b.truncate(2);
+        clone_b.truncate(2);
+        assert!(forked_b.shared_prefix().is_none());
+        let after_cow_mat = reloaded.forward_token(12, &mut forked_b, 4, false, None);
+        let after_ref_mat = reloaded.forward_token(12, &mut clone_b, 4, false, None);
+        assert_eq!(after_cow_mat, after_ref_mat);
     }
 }

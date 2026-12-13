@@ -1,31 +1,31 @@
 #!/usr/bin/env python3
-"""Streaming Multi-Million Real-Fact `.tfat-v2` Bulk Atlas Compiler (VM CPU).
+"""Streaming Multi-Million Real-Fact `.tfat-v2` Bulk Atlas Compiler & Hybrid v2.6 Querier (VM CPU).
 
 Maintainer: l4rp7
 License: Apache-2.0
 
 Streams real open-web knowledge corpora (HuggingFace datasets-server Wikipedia,
-STEM/math corpora, Python/POSIX reference facts, or local JSONL shards) into
-standard multi-shard `.tfat-v2` directories readable bit-for-bit by both Python
-(`fact_atlas_omniscience.py`) and the Pure-Rust AVX2 `pfrt_apex_engine`.
+STEM/math corpora, Python/POSIX/Git/Rust reference facts, Wikidata triples, or local
+JSONL shards) into standard multi-shard `.tfat-v2` + `FLX2` directories readable
+bit-for-bit by both Python (`fact_atlas_omniscience.py`) and Pure-Rust `pfrt_apex_engine`.
 
 Key engineering properties:
-  1. Bounded streaming RAM (`< 250 MB` per shard at `250K-500K` slots/shard),
-     allowing `5M-20M+` fact builds on modest 8 GB VM CPU machines (or scratch
-     builds in `/dev/shm` with immediate shard upload to Drive/HF Hub).
-  2. Deterministic 256-bit RaBitQ key deduplication + entity/alias extraction.
-  3. Automatic scale-aware `Binomial(256, 0.5)` extreme-value `max_hamming`
-     calibration (`recommended_max_hamming(total_slots)`) matching both
-     `fact_atlas_omniscience.py` and `rust/src/tfat_atlas.rs` so OOD false
-     positives remain `< 1e-4` from `1K` up to `50M+` slots.
-  4. Multi-shard memory-mapped querier (`MultiShardFactAtlasQuerier`) with
-     exact top-2 Hamming margin extraction for the 2-signal `AA-Omniscience`
-     abstention gate.
+  1. Bounded streaming RAM (`< 250 MB` per shard at `250K` slots/shard + compact `u64`
+     open-addressed dedup table `~134 MB` at 10M keys instead of `1.6 GB` Python sets).
+  2. Deterministic 256-bit RaBitQ key deduplication, `256` coarse buckets/shard,
+     LSB-first 2-bit ternary packing, `scale_bits = 1.0f32` (`0x3F800000`), and
+     zero-copy `FLX2` binary lexical sidecars (`facts_lex_XXXX.bin`).
+  3. Dual-compatible `manifest.json` (`"format": "tfat-v2"` + `"total_shards"` alongside
+     `"schema"` + `"n_shards"`) with both theoretical Binomial and empirical v2.6
+     correlated-null `recommended_max_hamming_v26(total_slots)` (`48` @ 5.7M, `47` @ 10M).
+  4. Multi-shard memory-mapped querier (`MultiShardFactAtlasQuerier`) with `fact_id`-deduped
+     top-16 Stage-1 retrieval + zero-copy `FLX2` Stage-2 verification + Hybrid v2.6 gate.
 """
 
 from __future__ import annotations
 
 import argparse
+import array
 import dataclasses
 import gzip
 import hashlib
@@ -40,7 +40,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -58,12 +58,24 @@ try:
         shard_section_offsets,
     )
     from .fact_atlas_omniscience import (  # type: ignore
+        BUCKET_SCALE_ONE_BITS,
         FactRecord,
+        HybridDecision,
+        HybridGateConfigV26,
+        LexRecord,
+        MmapLexSidecar,
+        NumericStatus,
         OmniscienceDecision,
         OmniscienceGateConfig,
         SemanticFactEncoder,
+        Stage2Verification,
+        empirical_ood_floor_v26,
         evaluate_omniscience_gate,
+        evaluate_omniscience_gate_v26,
         hamming_distances_u8,
+        recommended_max_hamming_v26,
+        verify_candidate_stage2,
+        write_flx2_sidecar,
     )
 except Exception:
     from atlas_v2 import (  # type: ignore
@@ -75,12 +87,24 @@ except Exception:
         shard_section_offsets,
     )
     from fact_atlas_omniscience import (  # type: ignore
+        BUCKET_SCALE_ONE_BITS,
         FactRecord,
+        HybridDecision,
+        HybridGateConfigV26,
+        LexRecord,
+        MmapLexSidecar,
+        NumericStatus,
         OmniscienceDecision,
         OmniscienceGateConfig,
         SemanticFactEncoder,
+        Stage2Verification,
+        empirical_ood_floor_v26,
         evaluate_omniscience_gate,
+        evaluate_omniscience_gate_v26,
         hamming_distances_u8,
+        recommended_max_hamming_v26,
+        verify_candidate_stage2,
+        write_flx2_sidecar,
     )
 
 USER_AGENT = (
@@ -96,6 +120,157 @@ _CAPITAL_RE = re.compile(
     r"(?:capital(?:\s+and\s+largest\s+city)?\s+(?:of\s+[^.,;]+\s+)?is\s+)([A-Z][A-Za-z\-\s]{1,36})",
     re.IGNORECASE,
 )
+
+
+# ============================================================================
+# 0. Compact Open-Addressed `uint64` Key Deduplicator (~8B/slot, ~134 MB @ 10M)
+# ============================================================================
+
+
+def dedup_key_u64(key_bytes: bytes, relation: str) -> int:
+    """Compute a non-zero 64-bit blake2b digest for `(key_bits, relation)` deduplication."""
+    digest = hashlib.blake2b(key_bytes + b"|" + relation.encode("utf-8"), digest_size=8).digest()
+    val = int.from_bytes(digest, "little", signed=False)
+    return val if val != 0 else 1
+
+
+class CompactU64Dedup:
+    """Memory-bounded open-addressed `array('Q')` hash set (~8 bytes/slot, ~134 MB at 10M keys)."""
+
+    def __init__(self, initial_pow2: int = 16, max_load: float = 0.62) -> None:
+        pow2 = max(10, int(initial_pow2))
+        self._cap = 1 << pow2
+        self._mask = self._cap - 1
+        self._max_load = float(max_load)
+        self._resize_at = int(self._cap * self._max_load)
+        self._table = array.array("Q", [0]) * self._cap
+        self._size = 0
+
+    def __len__(self) -> int:
+        return self._size
+
+    @property
+    def capacity(self) -> int:
+        return self._cap
+
+    @property
+    def ram_bytes(self) -> int:
+        return self._cap * 8
+
+    def _grow(self) -> None:
+        old = self._table
+        new_cap = self._cap << 1
+        new_mask = new_cap - 1
+        new_tbl = array.array("Q", [0]) * new_cap
+        for v in old:
+            if v != 0:
+                idx = (v ^ (v >> 33)) & new_mask
+                while new_tbl[idx] != 0:
+                    idx = (idx + 1) & new_mask
+                new_tbl[idx] = v
+        self._table = new_tbl
+        self._cap = new_cap
+        self._mask = new_mask
+        self._resize_at = int(new_cap * self._max_load)
+
+    def add_if_absent(self, h: int) -> bool:
+        """Insert non-zero 64-bit hash `h`. Returns True if newly added, False if already present."""
+        v = int(h) & 0xFFFFFFFFFFFFFFFF
+        if v == 0:
+            v = 1
+        if self._size >= self._resize_at:
+            self._grow()
+        tbl = self._table
+        mask = self._mask
+        idx = (v ^ (v >> 33)) & mask
+        while True:
+            cur = tbl[idx]
+            if cur == 0:
+                tbl[idx] = v
+                self._size += 1
+                return True
+            if cur == v:
+                return False
+            idx = (idx + 1) & mask
+
+    def contains(self, h: int) -> bool:
+        v = int(h) & 0xFFFFFFFFFFFFFFFF
+        if v == 0:
+            v = 1
+        tbl = self._table
+        mask = self._mask
+        idx = (v ^ (v >> 33)) & mask
+        while True:
+            cur = tbl[idx]
+            if cur == 0:
+                return False
+            if cur == v:
+                return True
+            idx = (idx + 1) & mask
+
+    def seed_from_shard(self, tfat_path: Path, lex_path: Optional[Path] = None, payload_path: Optional[Path] = None) -> int:
+        """Pre-seed dedup hashes directly from an existing `.tfat-v2` shard + `FLX2` or `.jsonl.gz` sidecar."""
+        mm = np.memmap(tfat_path, dtype=np.uint8, mode="r")
+        magic, _sid, n_buckets, n_slots, val_dim, val_fmt = struct.unpack_from("<8sIIQII", mm, 0)
+        if magic != TFAT_MAGIC:
+            raise ValueError(f"Invalid shard magic in {tfat_path}: {magic!r}")
+        off = shard_section_offsets(n_buckets, n_slots, val_dim, val_fmt)
+        keys = mm[off["keys_off"] : off["keys_off"] + n_slots * KEY_BYTES].reshape(n_slots, KEY_BYTES)
+
+        added = 0
+        if lex_path is not None and Path(lex_path).is_file():
+            sidecar = MmapLexSidecar(Path(lex_path))
+            try:
+                for i in range(min(n_slots, sidecar.n_slots)):
+                    lr = sidecar.get(i)
+                    rel = lr.relation if lr is not None else "definition"
+                    if self.add_if_absent(dedup_key_u64(keys[i].tobytes(), rel)):
+                        added += 1
+            finally:
+                sidecar.close()
+        elif payload_path is not None and Path(payload_path).is_file():
+            opener = gzip.open if str(payload_path).endswith(".gz") else open
+            with opener(payload_path, "rt", encoding="utf-8") as f:
+                for i, line in enumerate(f):
+                    if i >= n_slots:
+                        break
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    rel = str(row.get("relation", "definition"))
+                    if self.add_if_absent(dedup_key_u64(keys[i].tobytes(), rel)):
+                        added += 1
+        else:
+            for i in range(n_slots):
+                if self.add_if_absent(dedup_key_u64(keys[i].tobytes(), "definition")):
+                    added += 1
+        del mm
+        return added
+
+
+def backfill_flx2_from_payload(payload_path: Path, lex_path: Path, max_answer_bytes: int = 160) -> Tuple[int, int]:
+    """Stream an existing `facts_payload_XXXX.jsonl(.gz)` into a zero-copy `FLX2` sidecar without rebuilding `.tfat`."""
+    payload_path = Path(payload_path)
+    lex_path = Path(lex_path)
+    opener = gzip.open if str(payload_path).endswith(".gz") else open
+    rows: List[Dict[str, Any]] = []
+    with opener(payload_path, "rt", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            rows.append(
+                {
+                    "fact_id": int(obj.get("fact_id", len(rows))),
+                    "entity": str(obj.get("entity", "")),
+                    "matched_alias": str(obj.get("matched_alias", obj.get("entity", ""))),
+                    "relation": str(obj.get("relation", "definition")),
+                    "answer": str(obj.get("answer", "")),
+                }
+            )
+    n_bytes = write_flx2_sidecar(lex_path, rows, max_answer_bytes=max_answer_bytes)
+    return len(rows), n_bytes
 
 
 # ============================================================================
@@ -124,14 +299,10 @@ def recommended_max_hamming(
     hard_floor: int = 64,
     hard_cap: int = 92,
 ) -> int:
-    """Compute largest integer `d` such that `1 - (1 - P(Bin(256,0.5)<=d))^M <= target_ood_fp`.
+    """Compute theoretical Binomial(256, 0.5) bound (preserved for backward compatibility).
 
-    Guarantees OOD false-positive probability remains bounded even at 20M-50M slots:
-      - 1K slots  -> ~87
-      - 100K slots -> ~82
-      - 5M slots  -> ~77
-      - 20M slots -> ~75
-      - 50M slots -> ~74 (strictly below the 76 default used in `OmniscienceGateConfig`).
+    For live multi-million semantic corpora with correlated relation/domain backgrounds,
+    prefer `recommended_max_hamming_v26(total_slots)` (`48` @ 5.7M, `47` @ 10M).
     """
     m = max(1, int(total_slots))
     per_slot_target = target_ood_fp / float(m)
@@ -373,7 +544,7 @@ def stream_jsonl_facts(jsonl_path: Path, start_fact_id: int = 1) -> Iterator[Fac
 
 
 # ============================================================================
-# 3. Bounded-RAM Multi-Shard Streaming `.tfat-v2` Bulk Compiler
+# 3. Bounded-RAM Multi-Shard Streaming `.tfat-v2` + `FLX2` Bulk Compiler
 # ============================================================================
 
 
@@ -389,14 +560,16 @@ class BulkAtlasBuildStats:
     total_bytes: int
     elapsed_s: float
     facts_per_sec: float
+    recommended_max_hamming_v26: int = 48
+    total_lex_bytes: int = 0
 
 
 class StreamingBulkFactAtlasCompiler:
-    """Compiles 1K to 20M+ real facts into multi-shard `.tfat-v2` with bounded RAM.
+    """Compiles 1K to 20M+ real facts into multi-shard `.tfat-v2` + `FLX2` with bounded RAM.
 
     Each shard flushes once `max_slots_per_shard` is reached (`default=250_000`
-    slots -> `~12 MB` `.tfat-v2` binary + `~18 MB` gzipped payload per shard,
-    keeping peak VM memory under `~220 MB` even when compiling 20M slots).
+    slots, `buckets_per_shard=256` -> `~16 MB` `.tfat-v2` + `~34 MB` `FLX2` +
+    `~18 MB` gzipped payload per shard).
     """
 
     def __init__(
@@ -404,10 +577,13 @@ class StreamingBulkFactAtlasCompiler:
         out_dir: Path,
         val_dim: int = 128,
         max_slots_per_shard: int = 250_000,
-        buckets_per_shard: int = 64,
+        buckets_per_shard: int = 256,
         seed: int = 2026,
         compress_payloads: bool = True,
         deduplicate_keys: bool = True,
+        emit_flx2: bool = True,
+        start_shard_id: int = 0,
+        compact_dedup: bool = True,
     ) -> None:
         self.out_dir = Path(out_dir)
         self.val_dim = int(val_dim)
@@ -416,6 +592,9 @@ class StreamingBulkFactAtlasCompiler:
         self.seed = int(seed)
         self.compress_payloads = bool(compress_payloads)
         self.deduplicate_keys = bool(deduplicate_keys)
+        self.emit_flx2 = bool(emit_flx2)
+        self.start_shard_id = max(0, int(start_shard_id))
+        self.compact_dedup = bool(compact_dedup)
         self.encoder = SemanticFactEncoder(seed=self.seed, val_dim=self.val_dim)
 
     def _flush_shard(
@@ -451,7 +630,6 @@ class StreamingBulkFactAtlasCompiler:
                     if np.any(mask):
                         c = np.mean(sample_rots[mask], axis=0)
                         centroids[b] = c / max(float(np.linalg.norm(c)), 1e-8)
-            # Assign all slots in bounded chunks to keep peak RAM flat
             bucket_ids = np.empty((n_slots,), dtype=np.int32)
             chunk = 16384
             for start in range(0, n_slots, chunk):
@@ -464,13 +642,15 @@ class StreamingBulkFactAtlasCompiler:
         keys_sorted = keys_mat[order]
         vals_sorted = vals_mat[order]
         buckets_sorted = bucket_ids[order]
+        payloads_ordered = [payloads_list[int(orig_idx)] for orig_idx in order]
 
+        # Bucket directory with canonical scale_bits = 1.0f32 (0x3F800000) for Rust parity
         dir_entries = bytearray()
         cursor = 0
         counts = np.bincount(buckets_sorted, minlength=n_buckets)
         for b in range(n_buckets):
             cnt = int(counts[b])
-            dir_entries.extend(struct.pack("<QII", cursor, cnt, 0))
+            dir_entries.extend(struct.pack("<QII", cursor, cnt, BUCKET_SCALE_ONE_BITS))
             cursor += cnt
 
         off = shard_section_offsets(
@@ -521,11 +701,11 @@ class StreamingBulkFactAtlasCompiler:
         payload_path = self.out_dir / payload_name
         opener = gzip.open if self.compress_payloads else open
         with opener(payload_path, "wt", encoding="utf-8") as pf:
-            for slot_idx, orig_idx in enumerate(order):
-                row = {"slot_idx": slot_idx, **payloads_list[int(orig_idx)]}
+            for slot_idx, item in enumerate(payloads_ordered):
+                row = {"slot_idx": slot_idx, **item}
                 pf.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-        return {
+        meta: Dict[str, Any] = {
             "shard_id": shard_id,
             "filename": shard_name,
             "payload_filename": payload_name,
@@ -533,20 +713,86 @@ class StreamingBulkFactAtlasCompiler:
             "n_slots": n_slots,
             "file_size": off["file_size"],
         }
+        if self.emit_flx2:
+            lex_name = f"facts_lex_{shard_id:04d}.bin"
+            lex_bytes = write_flx2_sidecar(self.out_dir / lex_name, payloads_ordered)
+            meta["lex_filename"] = lex_name
+            meta["lex_bytes"] = lex_bytes
 
-    def compile_stream(self, records: Iterable[FactRecord]) -> Tuple[Dict[str, Any], BulkAtlasBuildStats]:
+        return meta
+
+    def write_manifest(
+        self,
+        shards_meta: Sequence[Dict[str, Any]],
+        unique_facts: int,
+        dedup_skipped: int,
+        elapsed_s: float,
+        preset: str = "semantic_fact_bulk_streaming",
+    ) -> Dict[str, Any]:
+        """Write dual-compatible `manifest.json` readable by both Python & Rust `StaticAtlasTier::open_dir`."""
+        ordered = sorted(shards_meta, key=lambda s: int(s["shard_id"]))
+        total_slots = sum(int(s["n_slots"]) for s in ordered)
+        total_buckets = sum(int(s["n_buckets"]) for s in ordered)
+        rec_max_hamming = recommended_max_hamming(total_slots)
+        rec_max_hamming_v26 = recommended_max_hamming_v26(total_slots, stage2_active=True)
+        ood_floor_v26 = round(empirical_ood_floor_v26(total_slots), 3)
+
+        manifest = {
+            "format": "tfat-v2",
+            "schema": "tfat_v2_semantic_fact_atlas_multishard",
+            "version": 2,
+            "preset": preset,
+            "total_shards": len(ordered),
+            "n_shards": len(ordered),
+            "total_slots": total_slots,
+            "total_buckets": total_buckets,
+            "val_dim": self.val_dim,
+            "val_format": VAL_FMT_TERNARY_2B,
+            "rotation_seed": self.seed,
+            "recommended_max_hamming": rec_max_hamming,
+            "recommended_max_hamming_v26": rec_max_hamming_v26,
+            "empirical_ood_floor_v26": ood_floor_v26,
+            "unique_facts": int(unique_facts),
+            "dedup_skipped": int(dedup_skipped),
+            "shards": list(ordered),
+            "compiled_s": round(float(elapsed_s), 3),
+        }
+        (self.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return manifest
+
+    def compile_stream(
+        self,
+        records: Iterable[FactRecord],
+        existing_shards_meta: Optional[Sequence[Dict[str, Any]]] = None,
+        existing_unique_facts: int = 0,
+        dedup_table: Optional[CompactU64Dedup] = None,
+        on_shard_flushed: Optional[Callable[[Dict[str, Any], int, int], None]] = None,
+    ) -> Tuple[Dict[str, Any], BulkAtlasBuildStats]:
         t0 = time.perf_counter()
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
-        seen_hashes: set[bytes] = set()
+        dedup_u64: Optional[CompactU64Dedup] = None
+        seen_hashes: Optional[set[bytes]] = None
+        if self.deduplicate_keys:
+            if dedup_table is not None:
+                dedup_u64 = dedup_table
+            elif self.compact_dedup:
+                dedup_u64 = CompactU64Dedup(initial_pow2=16)
+            else:
+                seen_hashes = set()
+
         buf_keys: List[np.ndarray] = []
         buf_rots: List[np.ndarray] = []
         buf_vals: List[np.ndarray] = []
         buf_payloads: List[Dict[str, Any]] = []
-        shards_meta: List[Dict[str, Any]] = []
+        shards_meta: List[Dict[str, Any]] = list(existing_shards_meta or [])
+        next_shard_id = max(
+            self.start_shard_id,
+            max((int(s["shard_id"]) + 1 for s in shards_meta), default=0),
+        )
 
-        unique_facts = 0
-        total_slots = 0
+        unique_facts = int(existing_unique_facts)
+        new_slots = 0
         dedup_skipped = 0
 
         for rec in records:
@@ -556,12 +802,16 @@ class StreamingBulkFactAtlasCompiler:
             for name in names:
                 k_u8, rot = self.encoder.encode_key_bits(name, rec.relation, rec.domain)
                 if self.deduplicate_keys:
-                    # 16-byte blake2b digest of (key_bits + canonical relation) keeps dedup RAM small
-                    h = hashlib.blake2b(k_u8.tobytes() + rec.relation.encode("utf-8"), digest_size=12).digest()
-                    if h in seen_hashes:
-                        dedup_skipped += 1
-                        continue
-                    seen_hashes.add(h)
+                    if dedup_u64 is not None:
+                        if not dedup_u64.add_if_absent(dedup_key_u64(k_u8.tobytes(), rec.relation)):
+                            dedup_skipped += 1
+                            continue
+                    elif seen_hashes is not None:
+                        h = hashlib.blake2b(k_u8.tobytes() + rec.relation.encode("utf-8"), digest_size=12).digest()
+                        if h in seen_hashes:
+                            dedup_skipped += 1
+                            continue
+                        seen_hashes.add(h)
                 buf_keys.append(k_u8)
                 buf_rots.append(rot)
                 buf_vals.append(val_packed)
@@ -576,49 +826,37 @@ class StreamingBulkFactAtlasCompiler:
                         "source": rec.source,
                     }
                 )
-                total_slots += 1
+                new_slots += 1
                 if len(buf_keys) >= self.max_slots_per_shard:
-                    shards_meta.append(
-                        self._flush_shard(len(shards_meta), buf_keys, buf_rots, buf_vals, buf_payloads)
-                    )
+                    meta = self._flush_shard(next_shard_id, buf_keys, buf_rots, buf_vals, buf_payloads)
+                    shards_meta.append(meta)
+                    next_shard_id += 1
                     buf_keys.clear()
                     buf_rots.clear()
                     buf_vals.clear()
                     buf_payloads.clear()
+                    if on_shard_flushed is not None:
+                        on_shard_flushed(meta, unique_facts, dedup_skipped)
 
         if buf_keys:
-            shards_meta.append(
-                self._flush_shard(len(shards_meta), buf_keys, buf_rots, buf_vals, buf_payloads)
-            )
+            meta = self._flush_shard(next_shard_id, buf_keys, buf_rots, buf_vals, buf_payloads)
+            shards_meta.append(meta)
+            next_shard_id += 1
             buf_keys.clear()
             buf_rots.clear()
             buf_vals.clear()
             buf_payloads.clear()
+            if on_shard_flushed is not None:
+                on_shard_flushed(meta, unique_facts, dedup_skipped)
 
         if not shards_meta:
             raise ValueError("Cannot compile bulk `.tfat-v2` Atlas from zero valid facts")
 
-        rec_max_hamming = recommended_max_hamming(total_slots)
-        total_bytes = sum(int(s["file_size"]) for s in shards_meta)
         elapsed_s = max(time.perf_counter() - t0, 1e-6)
-
-        manifest = {
-            "schema": "tfat_v2_semantic_fact_atlas_multishard",
-            "version": 2,
-            "preset": "semantic_fact_bulk_streaming",
-            "n_shards": len(shards_meta),
-            "total_slots": total_slots,
-            "total_buckets": sum(int(s["n_buckets"]) for s in shards_meta),
-            "val_dim": self.val_dim,
-            "val_format": VAL_FMT_TERNARY_2B,
-            "rotation_seed": self.seed,
-            "recommended_max_hamming": rec_max_hamming,
-            "unique_facts": unique_facts,
-            "dedup_skipped": dedup_skipped,
-            "shards": shards_meta,
-            "compiled_s": round(elapsed_s, 3),
-        }
-        (self.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        manifest = self.write_manifest(shards_meta, unique_facts, dedup_skipped, elapsed_s)
+        total_slots = int(manifest["total_slots"])
+        total_bytes = sum(int(s["file_size"]) for s in shards_meta)
+        total_lex_bytes = sum(int(s.get("lex_bytes", 0)) for s in shards_meta)
 
         stats = BulkAtlasBuildStats(
             out_dir=str(self.out_dir),
@@ -627,21 +865,23 @@ class StreamingBulkFactAtlasCompiler:
             total_slots=total_slots,
             dedup_skipped=dedup_skipped,
             val_dim=self.val_dim,
-            recommended_max_hamming=rec_max_hamming,
+            recommended_max_hamming=int(manifest["recommended_max_hamming"]),
             total_bytes=total_bytes,
             elapsed_s=round(elapsed_s, 3),
-            facts_per_sec=round(total_slots / elapsed_s, 1),
+            facts_per_sec=round(max(new_slots, total_slots) / elapsed_s, 1),
+            recommended_max_hamming_v26=int(manifest["recommended_max_hamming_v26"]),
+            total_lex_bytes=total_lex_bytes,
         )
         return manifest, stats
 
 
 # ============================================================================
-# 4. Multi-Shard Memory-Mapped Querier with Scale-Aware Omniscience Gate
+# 4. Multi-Shard Memory-Mapped Querier with Hybrid v2.6 Retrieval & Gate
 # ============================================================================
 
 
 class MultiShardFactAtlasQuerier:
-    """Zero-copy memmap querier across multi-shard `.tfat-v2` Atlas directories."""
+    """Zero-copy memmap querier across multi-shard `.tfat-v2` + `FLX2` Atlas directories."""
 
     def __init__(self, atlas_dir: Path, probe_buckets_per_shard: int = 8) -> None:
         self.atlas_dir = Path(atlas_dir)
@@ -649,10 +889,18 @@ class MultiShardFactAtlasQuerier:
         self.val_dim = int(self.manifest["val_dim"])
         self.seed = int(self.manifest.get("rotation_seed", 2026))
         self.probe_buckets = max(1, int(probe_buckets_per_shard))
+        total_slots = int(self.manifest["total_slots"])
+        self.total_slots = total_slots
         self.recommended_max_hamming = int(
             self.manifest.get(
                 "recommended_max_hamming",
-                recommended_max_hamming(int(self.manifest["total_slots"])),
+                recommended_max_hamming(total_slots),
+            )
+        )
+        self.recommended_max_hamming_v26 = int(
+            self.manifest.get(
+                "recommended_max_hamming_v26",
+                recommended_max_hamming_v26(total_slots, stage2_active=True),
             )
         )
         self.encoder = SemanticFactEncoder(seed=self.seed, val_dim=self.val_dim)
@@ -673,15 +921,46 @@ class MultiShardFactAtlasQuerier:
             buckets = [struct.unpack_from("<QII", dir_bytes, i * 16) for i in range(n_b)]
             centroids = mm[off["centroids_off"] : off["centroids_off"] + n_b * KEY_BYTES].reshape(n_b, KEY_BYTES)
             keys = mm[off["keys_off"] : off["keys_off"] + n_s * KEY_BYTES].reshape(n_s, KEY_BYTES)
+
+            lex_sidecar: Optional[MmapLexSidecar] = None
+            lex_fname = s.get("lex_filename") or f"facts_lex_{int(s['shard_id']):04d}.bin"
+            lex_path = self.atlas_dir / lex_fname
+            if lex_path.is_file():
+                lex_sidecar = MmapLexSidecar(lex_path)
+
             self._shards.append(
                 {
                     "meta": s,
                     "buckets": buckets,
                     "centroids": centroids,
                     "keys": keys,
+                    "lex_sidecar": lex_sidecar,
                     "payload_cache": None,
                 }
             )
+
+    def close(self) -> None:
+        for sh in self._shards:
+            if sh.get("lex_sidecar") is not None:
+                sh["lex_sidecar"].close()
+                sh["lex_sidecar"] = None
+
+    def _get_lex_record(self, shard_idx: int, slot_idx: int) -> LexRecord:
+        sh = self._shards[shard_idx]
+        sidecar: Optional[MmapLexSidecar] = sh.get("lex_sidecar")
+        if sidecar is not None:
+            lr = sidecar.get(slot_idx)
+            if lr is not None:
+                return lr
+        row = self._get_payload_row(shard_idx, slot_idx)
+        return LexRecord(
+            fact_id=int(row.get("fact_id", slot_idx)),
+            flags=0,
+            entity=str(row.get("entity", "")),
+            alias=str(row.get("matched_alias", row.get("entity", ""))),
+            relation=str(row.get("relation", "")),
+            answer=str(row.get("answer", "")),
+        )
 
     def _get_payload_row(self, shard_idx: int, slot_idx: int) -> Dict[str, Any]:
         sh = self._shards[shard_idx]
@@ -696,58 +975,84 @@ class MultiShardFactAtlasQuerier:
             sh["payload_cache"] = rows
         return sh["payload_cache"][slot_idx]
 
-    def query(
+    def _stage1_top_k(
         self,
-        entity: str,
-        relation: str = "definition",
-        domain: str = "",
+        q_u8: np.ndarray,
+        top_k: int = 16,
         exhaustive: bool = False,
-    ) -> Dict[str, Any]:
-        q_u8, _ = self.encoder.encode_key_bits(entity, relation, domain)
-        best_d1 = 256
-        best_d2 = 256
-        best_loc = (-1, -1)
+    ) -> List[Tuple[int, int, int]]:
+        """Collect global top-K `(hamming, shard_idx, slot_idx)` candidates across all shards."""
+        k_req = max(2, int(top_k))
+        all_cands: List[Tuple[int, int, int]] = []
 
         for s_idx, sh in enumerate(self._shards):
             if exhaustive or len(sh["buckets"]) <= self.probe_buckets:
                 dists = hamming_distances_u8(q_u8, sh["keys"])
                 if dists.size == 0:
                     continue
-                if dists.size == 1:
-                    d1, i1, d2 = int(dists[0]), 0, 256
-                else:
-                    part = np.argpartition(dists, 1)[:2]
-                    a, b = int(part[0]), int(part[1])
-                    if dists[a] <= dists[b]:
-                        i1, d1, d2 = a, int(dists[a]), int(dists[b])
-                    else:
-                        i1, d1, d2 = b, int(dists[b]), int(dists[a])
-                candidates = [(d1, s_idx, i1), (d2, s_idx, -1)]
+                k = min(k_req, int(dists.size))
+                part = np.argpartition(dists, k - 1)[:k] if k < dists.size else np.arange(dists.size)
+                for local_i in part:
+                    li = int(local_i)
+                    all_cands.append((int(dists[li]), s_idx, li))
             else:
                 c_dists = hamming_distances_u8(q_u8, sh["centroids"])
                 top_b = np.argpartition(c_dists, self.probe_buckets - 1)[: self.probe_buckets]
-                candidates = []
+                shard_cands: List[Tuple[int, int, int]] = []
                 for b_idx in top_b:
                     start_off, cnt, _ = sh["buckets"][int(b_idx)]
                     if cnt <= 0:
                         continue
                     sub_dists = hamming_distances_u8(q_u8, sh["keys"][start_off : start_off + cnt])
-                    k = min(2, int(sub_dists.size))
-                    part = np.argpartition(sub_dists, k - 1)[:k]
+                    k = min(k_req, int(sub_dists.size))
+                    part = np.argpartition(sub_dists, k - 1)[:k] if k < sub_dists.size else np.arange(sub_dists.size)
                     for local_i in part:
-                        candidates.append((int(sub_dists[int(local_i)]), s_idx, int(start_off + int(local_i))))
+                        li = int(local_i)
+                        shard_cands.append((int(sub_dists[li]), s_idx, int(start_off + li)))
+                shard_cands.sort(key=lambda x: (x[0], x[1], x[2]))
+                all_cands.extend(shard_cands[:k_req])
 
-            for d_val, cand_s, cand_slot in candidates:
-                if d_val < best_d1:
-                    best_d2 = best_d1
-                    best_d1 = d_val
-                    best_loc = (cand_s, cand_slot)
-                elif d_val < best_d2:
-                    best_d2 = d_val
+        all_cands.sort(key=lambda x: (x[0], x[1], x[2]))
+        return all_cands[:k_req]
+
+    def query(
+        self,
+        entity: str,
+        relation: str = "definition",
+        domain: str = "",
+        exhaustive: bool = False,
+        top_k: int = 16,
+    ) -> Dict[str, Any]:
+        """Stage-1 SimHash query with `fact_id`-deduped top-2 Hamming margin (backward-compatible API)."""
+        q_u8, _ = self.encoder.encode_key_bits(entity, relation, domain)
+        cands = self._stage1_top_k(q_u8, top_k=top_k, exhaustive=exhaustive)
+        if not cands:
+            return {
+                "hit": False,
+                "min_hamming": 256,
+                "second_hamming": 256,
+                "margin": 0,
+                "max_hamming_gate": self.recommended_max_hamming,
+                "max_hamming_gate_v26": self.recommended_max_hamming_v26,
+                "atlas_confidence": 0.0,
+                "record": None,
+                "top_k_candidates": [],
+            }
+
+        best_d1, best_s, best_slot = cands[0]
+        best_lex = self._get_lex_record(best_s, best_slot)
+        best_fid = best_lex.fact_id
+
+        # Deduplicate aliases sharing `fact_id` so margin reflects nearest distinct fact
+        best_d2 = 256
+        for d_val, cs, cslot in cands[1:]:
+            if self._get_lex_record(cs, cslot).fact_id != best_fid:
+                best_d2 = d_val
+                break
 
         margin = max(0, best_d2 - best_d1)
-        hit = best_loc[0] >= 0 and best_d1 <= self.recommended_max_hamming
-        payload = self._get_payload_row(best_loc[0], best_loc[1]) if best_loc[0] >= 0 and best_loc[1] >= 0 else None
+        hit = best_d1 <= self.recommended_max_hamming
+        payload = self._get_payload_row(best_s, best_slot)
         atlas_conf = max(0.0, min(1.0, (128.0 - float(best_d1)) / 128.0))
         return {
             "hit": hit,
@@ -755,13 +1060,133 @@ class MultiShardFactAtlasQuerier:
             "second_hamming": best_d2,
             "margin": margin,
             "max_hamming_gate": self.recommended_max_hamming,
+            "max_hamming_gate_v26": self.recommended_max_hamming_v26,
             "atlas_confidence": round(atlas_conf, 4),
             "record": payload,
+            "top_k_candidates": [
+                {"hamming": d, "shard_idx": cs, "slot_idx": cslot}
+                for d, cs, cslot in cands
+            ],
+        }
+
+    def query_hybrid_v26(
+        self,
+        entity: str,
+        relation: str = "definition",
+        domain: str = "",
+        exhaustive: bool = False,
+        top_k: int = 16,
+        token_entropy: float = 0.85,
+        logit_margin: float = 2.0,
+        loop_cos_sim: float = 0.90,
+        gate_cfg: Optional[HybridGateConfigV26] = None,
+    ) -> Dict[str, Any]:
+        """Full Hybrid v2.6 retrieval: Stage-1 top-K + zero-copy FLX2 Stage-2 + 2-tier AA-Omniscience gate."""
+        q_u8, _ = self.encoder.encode_key_bits(entity, relation, domain)
+        cands = self._stage1_top_k(q_u8, top_k=top_k, exhaustive=exhaustive)
+        cfg = gate_cfg or HybridGateConfigV26.for_atlas_scale(self.total_slots)
+
+        if not cands:
+            gate = evaluate_omniscience_gate_v26(
+                token_entropy=token_entropy,
+                logit_margin=logit_margin,
+                loop_cos_sim=loop_cos_sim,
+                atlas_min_hamming=256,
+                atlas_second_hamming=256,
+                atlas_confidence=0.0,
+                stage2_score=0.0,
+                salient_recall=0.0,
+                had_conflict=False,
+                cfg=cfg,
+            )
+            return {
+                "hit": False,
+                "decision": gate.decision.value,
+                "should_answer": gate.should_answer,
+                "min_hamming": 256,
+                "second_hamming": 256,
+                "margin": 0,
+                "atlas_confidence": 0.0,
+                "stage2": None,
+                "gate": dataclasses.asdict(gate),
+                "record": None,
+            }
+
+        scored: List[Tuple[int, int, int, LexRecord, Stage2Verification]] = []
+        any_conflict = False
+        for d_val, cs, cslot in cands:
+            lr = self._get_lex_record(cs, cslot)
+            ver = verify_candidate_stage2(entity, relation, lr.entity, lr.alias, lr.relation, lr.answer)
+            if ver.hard_conflict and ver.salient_recall >= 0.50 and d_val <= cfg.stage1_rescue_max_hamming:
+                any_conflict = True
+            scored.append((d_val, cs, cslot, lr, ver))
+
+        best = max(
+            scored,
+            key=lambda x: (
+                1 if (not x[4].hard_conflict and x[0] <= cfg.stage1_max_hamming and x[4].stage2_score >= cfg.min_stage2_score) else 0,
+                x[4].stage2_score - 0.004 * float(x[0]),
+            ),
+        )
+        d1, best_s, best_slot, best_lr, best_ver = best
+        best_fid = best_lr.fact_id
+        has_clean_verified = (not best_ver.hard_conflict) and (
+            (d1 <= cfg.stage1_max_hamming and best_ver.stage2_score >= cfg.min_stage2_score)
+            or (
+                d1 <= cfg.stage1_rescue_max_hamming
+                and best_ver.stage2_score >= cfg.stage2_rescue_min_score
+                and best_ver.salient_recall >= cfg.stage2_rescue_min_salient
+            )
+        )
+        had_conflict = (not has_clean_verified) and any_conflict
+
+        # Nearest distinct fact_id for true d2 - d1 margin
+        d2 = 256
+        for d_val, _cs, _cslot, lr, _ver in scored:
+            if lr.fact_id != best_fid:
+                d2 = d_val
+                break
+
+        margin = max(0, d2 - d1)
+        atlas_conf = max(0.0, min(1.0, (128.0 - float(d1)) / 128.0))
+        gate = evaluate_omniscience_gate_v26(
+            token_entropy=token_entropy,
+            logit_margin=logit_margin,
+            loop_cos_sim=loop_cos_sim,
+            atlas_min_hamming=d1,
+            atlas_second_hamming=d2,
+            atlas_confidence=atlas_conf,
+            stage2_score=best_ver.stage2_score,
+            salient_recall=best_ver.salient_recall,
+            had_conflict=had_conflict,
+            cfg=cfg,
+        )
+        rec_out = {
+            "fact_id": best_lr.fact_id,
+            "entity": best_lr.entity,
+            "matched_alias": best_lr.alias,
+            "relation": best_lr.relation,
+            "answer": best_lr.answer,
+            "shard_idx": best_s,
+            "slot_idx": best_slot,
+        }
+        return {
+            "hit": gate.decision == HybridDecision.ANSWER_GROUNDED,
+            "decision": gate.decision.value,
+            "should_answer": gate.should_answer,
+            "min_hamming": d1,
+            "second_hamming": d2,
+            "margin": margin,
+            "max_hamming_gate_v26": cfg.stage1_max_hamming,
+            "atlas_confidence": round(atlas_conf, 4),
+            "stage2": dataclasses.asdict(best_ver),
+            "gate": dataclasses.asdict(gate),
+            "record": rec_out,
         }
 
 
 def run_self_test(live_wiki_articles: int = 0) -> Dict[str, Any]:
-    """Verify multi-shard streaming build, scale-aware OOD gate, and exact recall."""
+    """Verify multi-shard streaming build, FLX2 sidecar, Hybrid v2.6 gate, and exact recall."""
     with tempfile.TemporaryDirectory(prefix="tfat_bulk_test_") as tmp:
         out_dir = Path(tmp) / "atlas"
         recs = list(builtin_stem_code_seed_facts(start_id=1))
@@ -784,11 +1209,20 @@ def run_self_test(live_wiki_articles: int = 0) -> Dict[str, Any]:
             buckets_per_shard=8,
             seed=2026,
             compress_payloads=True,
+            emit_flx2=True,
+            compact_dedup=True,
         )
         manifest, stats = compiler.compile_stream(recs)
         querier = MultiShardFactAtlasQuerier(out_dir, probe_buckets_per_shard=8)
 
-        # 1. Exact in-atlas recall check
+        # 0. Verify dual manifest format, FLX2 sidecar presence, and 1.0f32 bucket scale
+        assert manifest.get("format") == "tfat-v2" and manifest.get("total_shards") == manifest.get("n_shards")
+        shard0_bytes = (out_dir / manifest["shards"][0]["filename"]).read_bytes()
+        _off, _cnt, scale_bits = struct.unpack_from("<QII", shard0_bytes, 64)
+        assert scale_bits == BUCKET_SCALE_ONE_BITS, f"Expected 0x3F800000, got 0x{scale_bits:08x}"
+        assert (out_dir / manifest["shards"][0]["lex_filename"]).is_file()
+
+        # 1. Exact in-atlas recall check (v2.5 API preserved)
         q_exact = querier.query("speed of light in vacuum", "value", "physics", exhaustive=True)
         q_alias = querier.query("Kyber FIPS 203", "basis", "cryptography", exhaustive=True)
         # 2. OOD abstention check
@@ -800,8 +1234,11 @@ def run_self_test(live_wiki_articles: int = 0) -> Dict[str, Any]:
         d_20m = recommended_max_hamming(20_000_000)
         d_50m = recommended_max_hamming(50_000_000)
 
-        # 4. Evaluate 2-signal AA-Omniscience gate using scale-calibrated threshold
-        gate_cfg = OmniscienceGateConfig(atlas_grounding_max_hamming=querier.recommended_max_hamming, atlas_total_slots=stats.total_slots)
+        # 4. Evaluate v2.5 2-signal AA-Omniscience gate
+        gate_cfg = OmniscienceGateConfig(
+            atlas_grounding_max_hamming=querier.recommended_max_hamming,
+            atlas_total_slots=stats.total_slots,
+        )
         gate_in = evaluate_omniscience_gate(
             token_entropy=0.45,
             logit_margin=3.1,
@@ -823,6 +1260,22 @@ def run_self_test(live_wiki_articles: int = 0) -> Dict[str, Any]:
             cfg=gate_cfg,
         )
 
+        # 5. Evaluate Hybrid v2.6 retrieval (exact, wrong number -> ConflictRetract, false-friend -> Abstain)
+        v26_cfg = HybridGateConfigV26(stage1_max_hamming=48, atlas_total_slots=5_708_392, allow_parametric=False)
+        h_exact = querier.query_hybrid_v26(
+            "speed of light in vacuum", "value", "physics", exhaustive=True, gate_cfg=v26_cfg
+        )
+        h_conflict = querier.query_hybrid_v26(
+            "speed of light in vacuum", "is 300000000 m/s", "physics", exhaustive=True, gate_cfg=v26_cfg
+        )
+        h_ff = querier.query_hybrid_v26(
+            "Stefan-Boltzmann constant", "value", "physics", exhaustive=True, gate_cfg=v26_cfg
+        )
+        h_ood = querier.query_hybrid_v26(
+            "fictional_zxq91_lunar_parliament_tax", "rate", "unknown", exhaustive=True, gate_cfg=v26_cfg
+        )
+        querier.close()
+
         ok = (
             manifest["n_shards"] >= 2
             and q_exact["hit"]
@@ -834,6 +1287,12 @@ def run_self_test(live_wiki_articles: int = 0) -> Dict[str, Any]:
             and gate_ood.decision == OmniscienceDecision.ABSTAIN_UNCERTAIN
             and d_1k > d_5m >= d_20m >= d_50m
             and d_50m <= 76
+            and h_exact["decision"] == HybridDecision.ANSWER_GROUNDED.value
+            and h_conflict["decision"] == HybridDecision.CONFLICT_RETRACT.value
+            and h_ff["decision"] == HybridDecision.ABSTAIN_UNCERTAIN.value
+            and h_ood["decision"] == HybridDecision.ABSTAIN_UNCERTAIN.value
+            and recommended_max_hamming_v26(5_708_392) == 48
+            and recommended_max_hamming_v26(10_000_000) == 47
         )
         return {
             "passed": ok,
@@ -843,21 +1302,33 @@ def run_self_test(live_wiki_articles: int = 0) -> Dict[str, Any]:
             "live_wiki_facts": live_count,
             "facts_per_sec": stats.facts_per_sec,
             "max_hamming_scale": {"1K": d_1k, "5M": d_5m, "20M": d_20m, "50M": d_50m},
+            "max_hamming_v26_scale": {
+                "5.7M": recommended_max_hamming_v26(5_708_392),
+                "10M": recommended_max_hamming_v26(10_000_000),
+                "50M": recommended_max_hamming_v26(50_000_000),
+            },
             "exact_min_hamming": q_exact["min_hamming"],
             "ood_min_hamming": q_ood["min_hamming"],
             "gate_in": gate_in.decision.value,
             "gate_ood": gate_ood.decision.value,
+            "hybrid_v26": {
+                "exact": h_exact["decision"],
+                "wrong_num_conflict": h_conflict["decision"],
+                "false_friend": h_ff["decision"],
+                "ood": h_ood["decision"],
+                "flx2_bytes": stats.total_lex_bytes,
+            },
         }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Streaming Multi-Million `.tfat-v2` Fact Atlas Compiler")
+    parser = argparse.ArgumentParser(description="Streaming Multi-Million `.tfat-v2` Fact Atlas Compiler (Hybrid v2.6)")
     parser.add_argument("--out-dir", type=str, default="", help="Output directory for compiled `.tfat-v2` shards")
     parser.add_argument("--wiki-config", type=str, default="20231101.simple", help="HuggingFace Wikipedia config")
     parser.add_argument("--wiki-articles", type=int, default=0, help="Number of live HF Wikipedia articles to stream")
     parser.add_argument("--jsonl-in", type=str, default="", help="Optional local .jsonl/.jsonl.gz fact dump")
     parser.add_argument("--max-slots-per-shard", type=int, default=250_000)
-    parser.add_argument("--buckets-per-shard", type=int, default=64)
+    parser.add_argument("--buckets-per-shard", type=int, default=256)
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
 
@@ -887,6 +1358,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         out_dir=Path(args.out_dir),
         max_slots_per_shard=args.max_slots_per_shard,
         buckets_per_shard=args.buckets_per_shard,
+        emit_flx2=True,
+        compact_dedup=True,
     )
     _manifest, stats = compiler.compile_stream(_iter_all())
     print(json.dumps(dataclasses.asdict(stats), indent=2))

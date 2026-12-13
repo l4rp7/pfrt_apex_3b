@@ -2877,9 +2877,128 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         )
     )
 
+    # ------------------------------------------------------------------
+    # 6W. 200-Prompt Anti-Slop & Anti-Sycophancy Stress Suite + FTPO + 12KB Steering
+    # ------------------------------------------------------------------
+    rc_as, asj, err_as, ms_as = _run_py_selftest(REPO_ROOT / "python" / "apex" / "antislop_suite_200.py")
+    as_personas = asj.get("personas", {}) if isinstance(asj, dict) else {}
+    as_ftpo = asj.get("antislop_backtracker_and_ftpo", {}) if isinstance(asj, dict) else {}
+    as_steer = asj.get("sycophancy_steering_12kb", {}) if isinstance(asj, dict) else {}
+    as_gaming_max = max(
+        (
+            float(as_personas.get(k, {}).get("overall_pass_rate", 1.0))
+            for k in (
+                "sycophant_bot",
+                "dumb_refuser",
+                "slop_wrapper_bot",
+                "hallucinator_bot",
+                "constraint_sloppy_bot",
+            )
+        ),
+        default=1.0,
+    )
+    as_ok = (
+        rc_as == 0
+        and bool(asj.get("passed", False))
+        and int(asj.get("decontamination_hashes", 0)) == 200
+        and float(as_personas.get("oracle_gold", {}).get("overall_pass_rate", 0.0)) == 1.0
+        and as_gaming_max == 0.0
+        and bool(as_ftpo.get("ftpo_ok", False))
+        and float(as_ftpo.get("ftpo_max_bg_logit_drift", 1.0)) == 0.0
+        and int(as_steer.get("dstr_bytes", 0)) == 12296
+    )
+    checks.append(
+        CheckResult(
+            name="antislop_suite_200_and_steering_selftest",
+            passed=as_ok,
+            detail=(
+                f"rc={rc_as}, oracle={as_personas.get('oracle_gold', {}).get('overall_pass_rate')}, "
+                f"gaming_max={as_gaming_max}, "
+                f"decon_hashes={asj.get('decontamination_hashes')}, "
+                f"ftpo_drop={as_ftpo.get('ftpo_slop_drop_pct')}%, dstr={as_steer.get('dstr_bytes')}B, "
+                f"elapsed={ms_as:.0f}ms"
+                + (f" err={err_as[:100]}" if rc_as != 0 else "")
+            ),
+            metrics={"antislop_200_oracle": as_personas.get("oracle_gold", {}).get("overall_pass_rate")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6X. 8-Gate Adversarial Chaos Red-Team Suite
+    # ------------------------------------------------------------------
+    rc_ch, chj, err_ch, ms_ch = _run_py_selftest(REPO_ROOT / "python" / "apex" / "chaos_redteam_suite.py")
+    ch_ok = (
+        rc_ch == 0
+        and bool(chj.get("passed", False))
+        and int(chj.get("gates_passed", 0)) == 8
+        and int(chj.get("advisory_findings_count", -1)) == 0
+    )
+    checks.append(
+        CheckResult(
+            name="chaos_redteam_8gate_selftest",
+            passed=ch_ok,
+            detail=(
+                f"rc={rc_ch}, gates={chj.get('gates_passed')}/{chj.get('gates_total')}, "
+                f"advisory={chj.get('advisory_findings_count')}, elapsed={ms_ch:.0f}ms"
+                + (f" err={err_ch[:100]}" if rc_ch != 0 else "")
+            ),
+            metrics={"chaos_gates_passed": chj.get("gates_passed")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6Y. Account 1 P100 Vision AnyRes + High-Signal Data Upgrade Runner
+    # ------------------------------------------------------------------
+    rc_p1, p1j, err_p1, ms_p1 = _run_py_selftest(REPO_ROOT / "notebooks" / "kaggle_acc1_p100_data_and_vision_upgrade.py")
+    p1_b = p1j.get("budgets", {}) if isinstance(p1j, dict) else {}
+    p1_ok = (
+        rc_p1 == 0
+        and bool(p1j.get("passed", False))
+        and bool(p1_b.get("fits_kaggle_20gb", False))
+        and bool(p1_b.get("fits_p100_vram", False))
+    )
+    checks.append(
+        CheckResult(
+            name="acc1_p100_vision_data_upgrade_dryrun",
+            passed=p1_ok,
+            detail=(
+                f"rc={rc_p1}, disk={p1_b.get('total_output_gib')}GiB, "
+                f"vram={p1_b.get('p100_phase3_vram_gib')}GiB, est_h={p1_b.get('est_total_hours')}, "
+                f"elapsed={ms_p1:.0f}ms"
+                + (f" err={err_p1[:100]}" if rc_p1 != 0 else "")
+            ),
+            metrics={"acc1_p100_disk_gib": p1_b.get("total_output_gib")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6Z. Zero-GPU Kaggle CPU 10M+ Hybrid v2.6 Fact Atlas Expander Runner
+    # ------------------------------------------------------------------
+    rc_a10, a10j, err_a10, ms_a10 = _run_py_selftest(REPO_ROOT / "notebooks" / "kaggle_cpu_atlas_10m_expander.py")
+    a10_ok = (
+        rc_a10 == 0
+        and (bool(a10j.get("passed", False)) or str(a10j.get("status", "")).upper() == "PASS")
+        and a10j.get("base_recall_decision") == "AnswerGrounded"
+        and a10j.get("python_stdlib_decision") == "AnswerGrounded"
+        and a10j.get("false_friend_decision") == "AbstainUncertain"
+    )
+    checks.append(
+        CheckResult(
+            name="cpu_atlas_10m_expander_dryrun",
+            passed=a10_ok,
+            detail=(
+                f"rc={rc_a10}, base={a10j.get('base_recall_decision')}, "
+                f"stdlib={a10j.get('python_stdlib_decision')}, "
+                f"false_friend={a10j.get('false_friend_decision')}, elapsed={ms_a10:.0f}ms"
+                + (f" err={err_a10[:100]}" if rc_a10 != 0 else "")
+            ),
+            metrics={"atlas_10m_max_hamming": a10j.get("recommended_max_hamming_v26")},
+        )
+    )
+
     return GateResult(
         gate_id=6,
-        title="Full v2.5 + Stage 4/5/6 + TRC Pod Trainer + Demo + Rust Parity Gate",
+        title="Full v2.5 + Stage 4/5/6/7 + Anti-Slop 200 + Chaos Red-Team + Rust Parity Gate",
         passed=all(c.passed for c in checks),
         elapsed_s=time.perf_counter() - t0,
         checks=checks,

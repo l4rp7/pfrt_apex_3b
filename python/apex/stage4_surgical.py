@@ -16,7 +16,7 @@ continual-learning engines for PFR-T-Apex-3B:
   2. **LoopedWSP 16-Slot L1 Register File Partition**:
        Partitions L1 registers into 8 persistent + 8 cleanup-biased scratchpad
        slots enforcing read-update-cleanup hygiene (`l1_cleanup_ratio <= 0.05`).
-  3. **ALTER (arXiv:2612.16706) + LOKI Memory-Free SVD Null-Space Fallback +
+  3. **ALTER Soft-Null-Space Ridge Projection + LOKI Memory-Free SVD Fallback +
      Task-Bank Self-Replay Mixer (10-15%)**:
        Exact closed-form soft-null-space ridge projection
          `A'(s) = A C_n (C_n + s C_g + mu I)^{-1}`
@@ -785,22 +785,48 @@ class WspDiagnosticHarness:
         num_heads: Optional[int] = None,
         top_m: int = 6,
     ) -> List[Tuple[int, float]]:
-        """Rank candidate columns or heads by paired-seed contrastive activation discrepancy."""
+        """Rank candidate columns or heads by paired-seed contrastive SNR (`mean(d)/std(d)`).
+
+        When `act_fail.shape == act_pass.shape` with `N >= 2`, computes paired differences
+        `d = act_fail - act_pass` so shared prompt variance cancels before variance normalization;
+        otherwise falls back to pooled-variance two-sample SNR. Uses O(D) `np.argpartition`.
+        """
         af = np.asarray(act_fail, dtype=np.float32)
         ap = np.asarray(act_pass, dtype=np.float32)
-        mean_diff = np.mean(af, axis=0) - np.mean(ap, axis=0)
+        if af.ndim == 1:
+            af = af[np.newaxis, :]
+        if ap.ndim == 1:
+            ap = ap[np.newaxis, :]
+
+        if af.shape == ap.shape and af.shape[0] >= 2:
+            diff = af - ap
+            mean_diff = np.mean(diff, axis=0)
+            std_diff = np.sqrt(np.var(diff, axis=0, ddof=1) + np.float32(1e-8))
+            metric = mean_diff / std_diff
+        else:
+            mean_diff = np.mean(af, axis=0) - np.mean(ap, axis=0)
+            var_f = np.var(af, axis=0, ddof=1) if af.shape[0] >= 2 else np.zeros_like(mean_diff)
+            var_p = np.var(ap, axis=0, ddof=1) if ap.shape[0] >= 2 else np.zeros_like(mean_diff)
+            pooled_std = np.sqrt(np.float32(0.5) * (var_f + var_p) + np.float32(1e-8))
+            metric = mean_diff / pooled_std
 
         if kind == "column":
-            scores = np.abs(mean_diff)
+            scores = np.abs(metric)
         elif kind == "head_scale":
-            if num_heads is None or mean_diff.size % num_heads != 0:
+            if num_heads is None or metric.size % num_heads != 0:
                 raise ValueError("Invalid num_heads for head_scale contrastive ranking")
-            scores = np.linalg.norm(mean_diff.reshape(num_heads, -1), axis=1)
+            scores = np.linalg.norm(metric.reshape(num_heads, -1), axis=1)
         else:
             raise ValueError(f"Unsupported kind={kind!r}")
 
         top_m = min(int(top_m), int(scores.size))
-        idx = np.argsort(-scores)[:top_m]
+        if top_m <= 0:
+            return []
+        if top_m < scores.size:
+            part = np.argpartition(-scores, top_m - 1)[:top_m]
+            idx = part[np.argsort(-scores[part])]
+        else:
+            idx = np.argsort(-scores)
         return [(int(i), float(scores[i])) for i in idx]
 
     @staticmethod
@@ -885,6 +911,10 @@ class WspDiagnosticHarness:
         base_scores, base_correct, base_loops = eval_fn(weights, paired_seed)
         passes_used += 1
 
+        # Bonferroni / log-pass multiple-testing correction across evaluated candidates
+        n_cands = max(1, min(self.max_passes - 1, len(ranked_indices) * len(self.step_scales)))
+        min_z_eff = max(self.min_z_sigma, math.sqrt(2.0 * math.log(max(2.0, 2.0 * float(n_cands)))))
+
         best_res: Optional[WspEvaluationResult] = None
         best_weights: Optional[Dict[str, np.ndarray]] = None
 
@@ -914,7 +944,7 @@ class WspDiagnosticHarness:
                     edited_scores=ed_scores,
                     base_correct=base_correct,
                     edited_correct=ed_correct,
-                    min_z_sigma=self.min_z_sigma,
+                    min_z_sigma=min_z_eff,
                     min_pcr=self.min_pcr,
                     loop_states_base=base_loops,
                     loop_states_edited=ed_loops,
@@ -1122,7 +1152,7 @@ class WspDiagnosticHarness:
 
 
 # ============================================================================
-# 2. ALTER (arXiv:2612.16706) + LOKI Memory-Free SVD Fallback + Replay Mixer
+# 2. ALTER Soft-Null-Space Ridge Projection + LOKI Memory-Free SVD Fallback + Replay Mixer
 # ============================================================================
 
 PROTECTED_APEX_GATE_TOKENS: Tuple[str, ...] = (
@@ -1163,7 +1193,7 @@ def alter_project_matrix(
     mu: float = 1e-4,
     param_name: Optional[str] = None,
 ) -> np.ndarray:
-    """Exact closed-form ALTER soft-null-space ridge projection (arXiv:2612.16706):
+    """Exact closed-form ALTER soft-null-space ridge projection:
 
         A'(s) = A C_n (C_n + s C_g + mu I)^{-1}
 
@@ -2416,11 +2446,16 @@ class PhaseMaskSealEditor:
         y_target: np.ndarray,
         max_sweeps: int = 4,
         episodic_facts: Optional[Sequence[Tuple[np.ndarray, np.ndarray, str]]] = None,
+        protected_basis: Optional[Union[np.ndarray, Tuple[Optional[np.ndarray], Optional[np.ndarray]]]] = None,
+        protected_mode: str = "rows",
     ) -> Dict[str, Any]:
         """Fit KB-sized 1-bit `SC-CBB` phase sign-masks `(s_in, s_out)` without mutating frozen base `W`.
 
-        Uses alternating exact closed-form output sign matching + coordinate sign descent on `s_in`,
-        storing ONLY packed 1-bit `BIT1` bytes and optional `CRLEM-v2` episodic records.
+        Precomputes the sweep-invariant Gram matrix `Q = (X^T X) * (W_eff^T W_eff)` and
+        cross-moment `XTY = X^T Y_tgt` once (`W_s^T W_s == W_eff^T W_eff` for any sign vector
+        `s_out in {-1, +1}^{d_out}`), turning each coordinate flip into an O(d_in) vector update
+        algebraically identical to exact Frobenius coordinate descent. Optionally audits
+        protected-token subspace leakage on the induced effective weight delta `delta_W`.
         """
         if layer_name not in self._frozen_weights:
             raise KeyError(f"Unknown frozen layer {layer_name!r}")
@@ -2441,43 +2476,65 @@ class PhaseMaskSealEditor:
         y_base = x @ w_eff.T
         loss_before = float(np.mean((y_base - y_tgt) ** 2))
 
+        # Precompute invariant quadratic Gram Q and linear cross-moment XTY ONCE
+        xtx = x.T @ x                    # (d_in, d_in)
+        wtw = w_eff.T @ w_eff            # (d_in, d_in), invariant under any s_out in {-1, +1}
+        q_gram = xtx * wtw               # (d_in, d_in) Hadamard product
+        q_diag = np.diag(q_gram)         # (d_in,)
+        xty = x.T @ y_tgt                # (d_in, d_out)
+        w_xty_t = w_eff * xty.T          # (d_out, d_in)
+
         for _sweep in range(max(1, int(max_sweeps))):
-            # 1. Closed-form exact optimal output phase signs `s_out in {-1, +1}`
-            z = (x * s_in[np.newaxis, :]) @ w_eff.T  # (N, d_out)
-            dots_out = np.sum(z * y_tgt, axis=0)
+            # 1. Exact closed-form optimal output phase signs `s_out in {-1, +1}` in O(d_out * d_in)
+            dots_out = w_xty_t @ s_in
             s_out = np.where(dots_out >= 0.0, 1.0, -1.0)
 
-            # 2. Exact coordinate sign descent on `s_in in {-1, +1}`
-            # Maintain current residual R = (X * s_in) @ (W_eff * s_out[:, None])^T - Y_tgt
-            w_signed = w_eff * s_out[:, np.newaxis]  # (d_out, d_in)
-            res = (x * s_in[np.newaxis, :]) @ w_signed.T - y_tgt  # (N, d_out)
+            # 2. Exact coordinate sign descent on `s_in in {-1, +1}` via precomputed Q and b
+            b = s_out @ w_xty_t          # (d_in,) == sum_i s_out[i] * w_eff[i, j] * xty[j, i]
+            grad_h = q_gram @ s_in - b   # half-gradient of ||(X*s_in)W_s^T - Y||_F^2
             flipped_any = False
             for j in range(d_in):
-                # Flipping s_in[j] -> -s_in[j] shifts residual by delta_r = -2 * s_in[j] * x[:, j:j+1] @ w_signed[:, j:j+1].T
-                # Change in ||R||_F^2 = ||delta_r||^2 + 2 <R, delta_r>
-                xj = x[:, j]
-                wj = w_signed[:, j]
-                xj_sq = float(np.dot(xj, xj))
-                wj_sq = float(np.dot(wj, wj))
-                if xj_sq * wj_sq <= 1e-18:
+                qjj = float(q_diag[j])
+                if qjj <= 1e-18:
                     continue
-                inner = float(np.dot(xj, res @ wj))
-                delta_loss = 4.0 * xj_sq * wj_sq - 4.0 * s_in[j] * inner
+                delta_loss = 4.0 * qjj - 4.0 * s_in[j] * float(grad_h[j])
                 if delta_loss < -1e-12:
                     delta_s = -2.0 * s_in[j]
                     s_in[j] = -s_in[j]
-                    res += np.outer(delta_s * xj, wj)
+                    grad_h += delta_s * q_gram[:, j]
                     flipped_any = True
 
             # Re-solve exact s_out after s_in sweep
-            z = (x * s_in[np.newaxis, :]) @ w_eff.T
-            dots_out = np.sum(z * y_tgt, axis=0)
+            dots_out = w_xty_t @ s_in
             s_out = np.where(dots_out >= 0.0, 1.0, -1.0)
             if not flipped_any:
                 break
 
         y_after = ((x * s_in[np.newaxis, :]) @ w_eff.T) * s_out[np.newaxis, :]
         loss_after = float(np.mean((y_after - y_tgt) ** 2))
+
+        protected_leakage_norm = 0.0
+        if protected_basis is not None:
+            w_masked = (w_eff * s_out[:, np.newaxis]) * s_in[np.newaxis, :]
+            dw = w_masked - w_eff
+            if protected_mode == "rows":
+                q_p = _orthonormal_basis_f64(np.asarray(protected_basis, dtype=np.float64))
+                protected_leakage_norm = float(np.linalg.norm(dw @ q_p)) if q_p.shape[1] > 0 else 0.0
+            elif protected_mode == "cols":
+                q_p = _orthonormal_basis_f64(np.asarray(protected_basis, dtype=np.float64))
+                protected_leakage_norm = float(np.linalg.norm(q_p.T @ dw)) if q_p.shape[1] > 0 else 0.0
+            elif protected_mode == "both":
+                b_out, b_in = protected_basis if isinstance(protected_basis, tuple) else (protected_basis, protected_basis)
+                if b_out is not None:
+                    qo = _orthonormal_basis_f64(np.asarray(b_out, dtype=np.float64))
+                    if qo.shape[1] > 0:
+                        protected_leakage_norm = max(protected_leakage_norm, float(np.linalg.norm(qo.T @ dw)))
+                if b_in is not None:
+                    qi = _orthonormal_basis_f64(np.asarray(b_in, dtype=np.float64))
+                    if qi.shape[1] > 0:
+                        protected_leakage_norm = max(protected_leakage_norm, float(np.linalg.norm(dw @ qi)))
+            else:
+                raise ValueError(f"Unsupported protected_mode={protected_mode!r}")
 
         pm = PackedPhaseMask(
             task_id=str(task_id),
@@ -2513,6 +2570,7 @@ class PhaseMaskSealEditor:
             "loss_reduction_pct": (1.0 - loss_after / (loss_before + 1e-12)) * 100.0,
             "episodic_slots_written": episodic_written,
             "base_immutable": imm["is_immutable"],
+            "protected_leakage_norm": protected_leakage_norm,
         }
 
     def footprint_report(self) -> Dict[str, Any]:
@@ -2991,6 +3049,54 @@ def run_self_test() -> Dict[str, Any]:
     assert fit_b["loss_after"] < fit_b["loss_before"] * 0.5
     assert fit_a["mask_bytes"] == 12  # (64 + 32) / 8 = 12 bytes!
 
+    # (7b) Wave 2 verification: Phase-Mask protected_basis leakage audit + invariant-Gram exactness
+    q_pm_prot = build_protected_token_subspace(rng.standard_normal((16, 64)).astype(np.float32), [0, 1, 2])
+    fit_a_prot = pm_editor.fit_phase_mask_self_edit(
+        task_id="seal_task_a_prot",
+        layer_name="layers.0.mlp.down_proj",
+        x_in=x_pm,
+        y_target=y_target_a,
+        max_sweeps=4,
+        protected_basis=q_pm_prot,
+        protected_mode="rows",
+    )
+    assert abs(fit_a_prot["loss_after"] - fit_a["loss_after"]) < 1e-12
+    assert fit_a_prot["protected_leakage_norm"] > 0.0
+
+    # (7c) Wave 2 verification: Paired SNR beats raw mean-diff under high-variance distractor
+    base_act = rng.standard_normal((64, 32)).astype(np.float32) * 3.0
+    af_snr = base_act.copy()
+    ap_snr = base_act.copy()
+    # Distractor col 0 has huge unpaired noise + small lucky mean; true col 17 has tight paired shift
+    af_snr[:, 0] += rng.standard_normal(64).astype(np.float32) * 8.0 + 1.2
+    af_snr[:, 17] += 0.9 + rng.standard_normal(64).astype(np.float32) * 0.05
+    ranked_snr = WspDiagnosticHarness.rank_contrastive_candidates(
+        af_snr, ap_snr, param_name="mlp.down_proj", kind="column", top_m=3
+    )
+    assert ranked_snr[0][0] == 17, f"Paired SNR failed to rank planted col 17 first: {ranked_snr}"
+
+    # (7d) Wave 2 verification: Bonferroni/log-pass MTC blocks p-hacked ~2.25-sigma noise over 16 candidates
+    n_mtc = 64
+    base_sc_mtc = np.zeros(n_mtc, dtype=np.float64)
+    ok_mtc = np.ones(n_mtc, dtype=bool)
+    # Construct noise vector with exact z = 2.25 (would pass raw 2.0*SE, must fail MTC sqrt(2*ln(32))=2.633)
+    raw_u = rng.standard_normal(n_mtc)
+    raw_u = (raw_u - raw_u.mean()) / raw_u.std(ddof=1)
+    ed_sc_mtc = 2.25 / math.sqrt(n_mtc) + raw_u
+    # Verify exact z = 2.25
+    assert 2.20 < (ed_sc_mtc.mean() / (ed_sc_mtc.std(ddof=1) / math.sqrt(n_mtc))) < 2.30
+
+    def _eval_mtc(w_dict: Mapping[str, np.ndarray], seed: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if np.array_equal(w_dict["probe.weight"], w_true):
+            return base_sc_mtc, ok_mtc, np.ones((4, 8), dtype=np.float32)
+        return ed_sc_mtc, ok_mtc, np.ones((4, 8), dtype=np.float32)
+
+    mtc_ranked = [("column", "probe.weight", c, 1.0) for c in range(4)]  # 4 * 4 scales = 16 cands -> min_z_eff=2.633
+    _, mtc_res = WspDiagnosticHarness(max_passes=30, min_z_sigma=2.0).search_and_verify(
+        {"probe.weight": w_true}, mtc_ranked, _eval_mtc, paired_seed=2026
+    )
+    assert mtc_res.accepted is False, f"MTC failed to block 2.25-sigma multi-candidate noise: {mtc_res}"
+
     return {
         "status": "PASS",
         "all_passed": True,
@@ -3021,6 +3127,9 @@ def run_self_test() -> Dict[str, Any]:
         "phase_mask_seal_task_a_forgetting": task_a_forgetting,
         "phase_mask_seal_loss_reduction_a_pct": round(fit_a["loss_reduction_pct"], 2),
         "phase_mask_seal_total_bytes": pm_fp["total_mask_bytes"],
+        "phase_mask_seal_protected_leakage": round(fit_a_prot["protected_leakage_norm"], 6),
+        "wsp_paired_snr_planted_top1": (ranked_snr[0][0] == 17),
+        "wsp_mtc_noise_blocked": (not mtc_res.accepted),
         "elapsed_sec": round(time.perf_counter() - t0, 4),
     }
 

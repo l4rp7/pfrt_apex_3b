@@ -40,6 +40,53 @@ pub const I2S_SAFE_I16_BLOCKS: usize = 16;
 pub const BITCOS_BLOCK_WEIGHTS: usize = 128;
 /// Number of presence bitmap bytes per `BITCOS` 128-weight block.
 pub const BITCOS_BITMAP_BYTES: usize = 16;
+/// Pre-reserved per-thread activation scratch buffer cap (`cols <= 12288`, 8 lanes = 96 KiB)
+/// avoiding both heap allocation on `o_proj=6144` / `down_proj=10752` and per-call stack zero-init.
+const SCRATCH_ACT_CAP: usize = 12288;
+
+thread_local! {
+    static ACT_I8_SCRATCH: std::cell::RefCell<Vec<i8>> =
+        std::cell::RefCell::new(Vec::with_capacity(SCRATCH_ACT_CAP));
+}
+
+#[inline]
+fn with_act_scratch<R>(needed: usize, f: impl FnOnce(&mut [i8]) -> R) -> R {
+    ACT_I8_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            if buf.len() < needed {
+                buf.resize(needed, 0);
+            }
+            f(&mut buf[..needed])
+        } else {
+            let mut fallback = vec![0i8; needed];
+            f(&mut fallback[..needed])
+        }
+    })
+}
+/// Row threshold above which 2-thread `rayon::join` row split activates.
+const RAYON_ROW_SPLIT_THRESHOLD: usize = 512;
+
+#[derive(Clone, Copy)]
+struct SyncConstPtr<T>(*const T);
+unsafe impl<T> Send for SyncConstPtr<T> {}
+unsafe impl<T> Sync for SyncConstPtr<T> {}
+impl<T> SyncConstPtr<T> {
+    #[inline(always)]
+    fn ptr(self) -> *const T {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SyncMutPtr<T>(*mut T);
+unsafe impl<T> Send for SyncMutPtr<T> {}
+unsafe impl<T> Sync for SyncMutPtr<T> {}
+impl<T> SyncMutPtr<T> {
+    #[inline(always)]
+    fn ptr(self) -> *mut T {
+        self.0
+    }
+}
 
 // ============================================================================
 // 1. PackedI2S (BitNet 128-weight Interleaved 2-bit Ternary)
@@ -996,16 +1043,10 @@ pub fn i2s_matvec_f32(
     out: &mut [f32],
 ) {
     let cols = w.cols();
-    if cols <= 4096 {
-        let mut q_stack = [0i8; 4096];
-        let q_buf = &mut q_stack[..cols];
+    with_act_scratch(cols, |q_buf| {
         let stats = quantize_act_i8_avx2(x, in_triple, q_buf);
         i2s_row4_matvec(w, q_buf, stats.scale, stats.y_sum, out);
-    } else {
-        let mut q_buf = vec![0i8; cols];
-        let stats = quantize_act_i8_avx2(x, in_triple, &mut q_buf);
-        i2s_row4_matvec(w, &q_buf, stats.scale, stats.y_sum, out);
-    }
+    });
     if let Some(t_out) = out_triple {
         apply_sccbb_sign_out_avx2(out, t_out);
     }
@@ -1065,25 +1106,22 @@ unsafe fn i2s_accum_1row_block(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn i2s_row4_matvec_avx2(
-    w: &PackedI2S,
-    x_q: &[i8],
+unsafe fn i2s_row4_chunk_avx2(
+    w_base: *const u8,
+    row_bytes: usize,
+    n_blocks: usize,
+    row_start: usize,
+    row_end: usize,
+    x_base: *const i8,
     combined_scale: f32,
     y_sum: i32,
-    out: &mut [f32],
+    out_ptr: *mut f32,
 ) {
-    let rows = w.rows();
-    let cols = w.cols();
-    let row_bytes = w.row_bytes();
-    let n_blocks = cols / I2S_BLOCK_WEIGHTS;
-    let w_base = w.raw_bytes().as_ptr();
-    let x_base = x_q.as_ptr();
-
     let mask_03 = _mm256_set1_epi8(0x03);
     let ones_i16 = _mm256_set1_epi16(1);
 
-    let mut r = 0usize;
-    while r + 4 <= rows {
+    let mut r = row_start;
+    while r + 4 <= row_end {
         let p0 = w_base.add(r * row_bytes);
         let p1 = w_base.add((r + 1) * row_bytes);
         let p2 = w_base.add((r + 2) * row_bytes);
@@ -1135,14 +1173,14 @@ unsafe fn i2s_row4_matvec_avx2(
             chunk_start = chunk_end;
         }
 
-        out[r] = ((hsum_epi32_avx2(acc32_0) - y_sum) as f32) * combined_scale;
-        out[r + 1] = ((hsum_epi32_avx2(acc32_1) - y_sum) as f32) * combined_scale;
-        out[r + 2] = ((hsum_epi32_avx2(acc32_2) - y_sum) as f32) * combined_scale;
-        out[r + 3] = ((hsum_epi32_avx2(acc32_3) - y_sum) as f32) * combined_scale;
+        *out_ptr.add(r) = ((hsum_epi32_avx2(acc32_0) - y_sum) as f32) * combined_scale;
+        *out_ptr.add(r + 1) = ((hsum_epi32_avx2(acc32_1) - y_sum) as f32) * combined_scale;
+        *out_ptr.add(r + 2) = ((hsum_epi32_avx2(acc32_2) - y_sum) as f32) * combined_scale;
+        *out_ptr.add(r + 3) = ((hsum_epi32_avx2(acc32_3) - y_sum) as f32) * combined_scale;
         r += 4;
     }
 
-    while r < rows {
+    while r < row_end {
         let p0 = w_base.add(r * row_bytes);
         let mut acc32 = _mm256_setzero_si256();
         let mut chunk_start = 0usize;
@@ -1170,8 +1208,36 @@ unsafe fn i2s_row4_matvec_avx2(
             acc32 = _mm256_add_epi32(acc32, _mm256_madd_epi16(acc16, ones_i16));
             chunk_start = chunk_end;
         }
-        out[r] = ((hsum_epi32_avx2(acc32) - y_sum) as f32) * combined_scale;
+        *out_ptr.add(r) = ((hsum_epi32_avx2(acc32) - y_sum) as f32) * combined_scale;
         r += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn i2s_row4_matvec_avx2(
+    w: &PackedI2S,
+    x_q: &[i8],
+    combined_scale: f32,
+    y_sum: i32,
+    out: &mut [f32],
+) {
+    let rows = w.rows();
+    let cols = w.cols();
+    let row_bytes = w.row_bytes();
+    let n_blocks = cols / I2S_BLOCK_WEIGHTS;
+    let w_base = SyncConstPtr(w.raw_bytes().as_ptr());
+    let x_base = SyncConstPtr(x_q.as_ptr());
+    let out_ptr = SyncMutPtr(out.as_mut_ptr());
+
+    if rows >= RAYON_ROW_SPLIT_THRESHOLD {
+        let mid = ((rows / 2) & !3).max(4);
+        rayon::join(
+            || i2s_row4_chunk_avx2(w_base.ptr(), row_bytes, n_blocks, 0, mid, x_base.ptr(), combined_scale, y_sum, out_ptr.ptr()),
+            || i2s_row4_chunk_avx2(w_base.ptr(), row_bytes, n_blocks, mid, rows, x_base.ptr(), combined_scale, y_sum, out_ptr.ptr()),
+        );
+    } else {
+        i2s_row4_chunk_avx2(w_base.ptr(), row_bytes, n_blocks, 0, rows, x_base.ptr(), combined_scale, y_sum, out_ptr.ptr());
     }
 }
 
@@ -1374,15 +1440,54 @@ unsafe fn i2s_b4_matvec_avx2(
     }
 }
 
-/// 8-lane loop-folded `I2_S` matvec with exact `16 / 16` YMM register-file saturation
-/// and live per-lane `SC-CBB` phase folding.
-pub fn loopfold_b8_matvec(
+/// Gather salient input activations for 8 lanes with optional `SC-CBB` input sign fold.
+fn gather_dtr_x_sal_batch8(
+    patch: &DtrResidualPatch,
+    xs: [&[f32]; 8],
+    in_bank: Option<&ScCbbBank>,
+    in_phases: [usize; 8],
+) -> [Vec<f32>; 8] {
+    let n_sal = patch.salient_cols.len();
+    let mut x_sal: [Vec<f32>; 8] = [
+        vec![0.0f32; n_sal],
+        vec![0.0f32; n_sal],
+        vec![0.0f32; n_sal],
+        vec![0.0f32; n_sal],
+        vec![0.0f32; n_sal],
+        vec![0.0f32; n_sal],
+        vec![0.0f32; n_sal],
+        vec![0.0f32; n_sal],
+    ];
+    for l in 0..8 {
+        if let Some(bank) = in_bank {
+            let t_in = bank.triple_for_phase(in_phases[l]);
+            for (j, &c) in patch.salient_cols.iter().enumerate() {
+                x_sal[l][j] = xs[l][c] * t_in.sign_at(c);
+            }
+        } else {
+            for (j, &c) in patch.salient_cols.iter().enumerate() {
+                x_sal[l][j] = xs[l][c];
+            }
+        }
+    }
+    x_sal
+}
+
+/// Fused 8-lane loop-folded `I2_S` matvec with spill-free 1-quarter AVX2 inner loop,
+/// stack scratch up to `cols <= 12288`, 2-thread `rayon::join` row split (`rows >= 512`),
+/// and single-pass fused `DTR-1%` + `SC-CBB` output sign + `row_ratios` + `LP-DST` epilogue
+/// achieving literal `0.00e0` bit-exact parity with 8x sequential `matvec_with_dtr`.
+#[allow(clippy::too_many_arguments)]
+pub fn loopfold_b8_matvec_fused(
     w: &PackedI2S,
     xs: [&[f32]; 8],
     in_bank: Option<&ScCbbBank>,
     in_phases: [usize; 8],
     out_bank: Option<&ScCbbBank>,
     out_phases: [usize; 8],
+    row_ratios: Option<&[f32]>,
+    lp_dst_gains: Option<[&[f32]; 8]>,
+    dtr: Option<&DtrResidualPatch>,
     mut outs: [&mut [f32]; 8],
 ) {
     let cols = w.cols();
@@ -1391,60 +1496,73 @@ pub fn loopfold_b8_matvec(
         assert_eq!(xs[l].len(), cols);
         assert_eq!(outs[l].len(), rows);
     }
+    if let Some(rr) = row_ratios {
+        assert_eq!(rr.len(), rows);
+    }
+    if let Some(gs) = lp_dst_gains {
+        for l in 0..8 {
+            assert_eq!(gs[l].len(), rows);
+        }
+    }
+    if let Some(p) = dtr {
+        assert_eq!(p.rows, rows);
+        assert_eq!(p.in_cols, cols);
+    }
 
     let mut stats = [QuantizedActStats {
         scale: 0.0,
         y_sum: 0,
     }; 8];
+    let dtr_x_sal = dtr.map(|p| gather_dtr_x_sal_batch8(p, xs, in_bank, in_phases));
 
-    if cols <= 4096 {
-        let mut q_stack = [[0i8; 4096]; 8];
+    with_act_scratch(cols * 8, |q_all| {
         for l in 0..8 {
             let t_in = in_bank.map(|b| b.triple_for_phase(in_phases[l]));
-            stats[l] = quantize_act_i8_avx2(xs[l], t_in.as_ref(), &mut q_stack[l][..cols]);
+            stats[l] =
+                quantize_act_i8_avx2(xs[l], t_in.as_ref(), &mut q_all[l * cols..(l + 1) * cols]);
         }
         let q_refs: [&[i8]; 8] = [
-            &q_stack[0][..cols],
-            &q_stack[1][..cols],
-            &q_stack[2][..cols],
-            &q_stack[3][..cols],
-            &q_stack[4][..cols],
-            &q_stack[5][..cols],
-            &q_stack[6][..cols],
-            &q_stack[7][..cols],
+            &q_all[0..cols],
+            &q_all[cols..2 * cols],
+            &q_all[2 * cols..3 * cols],
+            &q_all[3 * cols..4 * cols],
+            &q_all[4 * cols..5 * cols],
+            &q_all[5 * cols..6 * cols],
+            &q_all[6 * cols..7 * cols],
+            &q_all[7 * cols..8 * cols],
         ];
-        i2s_b8_matvec_prequant(w, q_refs, stats, &mut outs);
-    } else {
-        let mut q_vecs = [
-            vec![0i8; cols],
-            vec![0i8; cols],
-            vec![0i8; cols],
-            vec![0i8; cols],
-            vec![0i8; cols],
-            vec![0i8; cols],
-            vec![0i8; cols],
-            vec![0i8; cols],
-        ];
-        for l in 0..8 {
-            let t_in = in_bank.map(|b| b.triple_for_phase(in_phases[l]));
-            stats[l] = quantize_act_i8_avx2(xs[l], t_in.as_ref(), &mut q_vecs[l]);
-        }
-        let q_refs: [&[i8]; 8] = [
-            &q_vecs[0], &q_vecs[1], &q_vecs[2], &q_vecs[3], &q_vecs[4], &q_vecs[5], &q_vecs[6],
-            &q_vecs[7],
-        ];
-        i2s_b8_matvec_prequant(w, q_refs, stats, &mut outs);
-    }
-
-    if let Some(ob) = out_bank {
-        for l in 0..8 {
-            let t_out = ob.triple_for_phase(out_phases[l]);
-            apply_sccbb_sign_out_avx2(outs[l], &t_out);
-        }
-    }
+        i2s_b8_fused_dispatch(
+            w,
+            q_refs,
+            stats,
+            out_bank,
+            out_phases,
+            row_ratios,
+            lp_dst_gains,
+            dtr,
+            dtr_x_sal.as_ref(),
+            &mut outs,
+        );
+    });
 }
 
-/// Low-level 8-lane pre-quantized `I2_S` matvec kernel.
+/// 8-lane loop-folded `I2_S` matvec with spill-free 1-quarter AVX2 inner loop,
+/// stack scratch up to `cols <= 12288`, `rayon::join` 2-thread row split, and live `SC-CBB` folding.
+pub fn loopfold_b8_matvec(
+    w: &PackedI2S,
+    xs: [&[f32]; 8],
+    in_bank: Option<&ScCbbBank>,
+    in_phases: [usize; 8],
+    out_bank: Option<&ScCbbBank>,
+    out_phases: [usize; 8],
+    outs: [&mut [f32]; 8],
+) {
+    loopfold_b8_matvec_fused(
+        w, xs, in_bank, in_phases, out_bank, out_phases, None, None, None, outs,
+    );
+}
+
+/// Low-level 8-lane pre-quantized `I2_S` matvec kernel (spill-free 1-quarter AVX2 + 2-thread split).
 pub fn i2s_b8_matvec_prequant(
     w: &PackedI2S,
     x_qs: [&[i8]; 8],
@@ -1457,7 +1575,24 @@ pub fn i2s_b8_matvec_prequant(
         assert_eq!(x_qs[l].len(), cols);
         assert_eq!(outs[l].len(), rows);
     }
+    i2s_b8_fused_dispatch(w, x_qs, stats, None, [0; 8], None, None, None, None, outs);
+}
 
+#[allow(clippy::too_many_arguments)]
+fn i2s_b8_fused_dispatch(
+    w: &PackedI2S,
+    x_qs: [&[i8]; 8],
+    stats: [QuantizedActStats; 8],
+    out_bank: Option<&ScCbbBank>,
+    out_phases: [usize; 8],
+    row_ratios: Option<&[f32]>,
+    lp_dst_gains: Option<[&[f32]; 8]>,
+    dtr: Option<&DtrResidualPatch>,
+    dtr_x_sal: Option<&[Vec<f32>; 8]>,
+    outs: &mut [&mut [f32]; 8],
+) {
+    let rows = w.rows();
+    let cols = w.cols();
     let scales = [
         w.scale() * stats[0].scale,
         w.scale() * stats[1].scale,
@@ -1482,105 +1617,368 @@ pub fn i2s_b8_matvec_prequant(
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") {
-            unsafe {
-                i2s_b8_matvec_avx2(w, x_qs, scales, y_sums, outs);
+            let w_base = SyncConstPtr(w.raw_bytes().as_ptr());
+            let q_ptrs = [
+                SyncConstPtr(x_qs[0].as_ptr()),
+                SyncConstPtr(x_qs[1].as_ptr()),
+                SyncConstPtr(x_qs[2].as_ptr()),
+                SyncConstPtr(x_qs[3].as_ptr()),
+                SyncConstPtr(x_qs[4].as_ptr()),
+                SyncConstPtr(x_qs[5].as_ptr()),
+                SyncConstPtr(x_qs[6].as_ptr()),
+                SyncConstPtr(x_qs[7].as_ptr()),
+            ];
+            let out_ptrs = [
+                SyncMutPtr(outs[0].as_mut_ptr()),
+                SyncMutPtr(outs[1].as_mut_ptr()),
+                SyncMutPtr(outs[2].as_mut_ptr()),
+                SyncMutPtr(outs[3].as_mut_ptr()),
+                SyncMutPtr(outs[4].as_mut_ptr()),
+                SyncMutPtr(outs[5].as_mut_ptr()),
+                SyncMutPtr(outs[6].as_mut_ptr()),
+                SyncMutPtr(outs[7].as_mut_ptr()),
+            ];
+            let out_triples = out_bank.map(|ob| {
+                let mut arr = [(
+                    SyncConstPtr(std::ptr::null::<u8>()),
+                    SyncConstPtr(std::ptr::null::<u8>()),
+                    SyncConstPtr(std::ptr::null::<u8>()),
+                ); 8];
+                for l in 0..8 {
+                    let t = ob.triple_for_phase(out_phases[l]);
+                    arr[l] = (
+                        SyncConstPtr(t.a0.as_ptr()),
+                        SyncConstPtr(t.a1.as_ptr()),
+                        SyncConstPtr(t.a2.as_ptr()),
+                    );
+                }
+                arr
+            });
+            let rr_ptr = row_ratios.map(|r| SyncConstPtr(r.as_ptr()));
+            let lp_ptrs = lp_dst_gains.map(|gs| {
+                [
+                    SyncConstPtr(gs[0].as_ptr()),
+                    SyncConstPtr(gs[1].as_ptr()),
+                    SyncConstPtr(gs[2].as_ptr()),
+                    SyncConstPtr(gs[3].as_ptr()),
+                    SyncConstPtr(gs[4].as_ptr()),
+                    SyncConstPtr(gs[5].as_ptr()),
+                    SyncConstPtr(gs[6].as_ptr()),
+                    SyncConstPtr(gs[7].as_ptr()),
+                ]
+            });
+            let dtr_pack = match (dtr, dtr_x_sal) {
+                (Some(p), Some(xs_sal)) => Some((
+                    SyncConstPtr(p.q2_trits.as_ptr()),
+                    SyncConstPtr(p.s2_scales.as_ptr()),
+                    p.salient_cols.len(),
+                    [
+                        SyncConstPtr(xs_sal[0].as_ptr()),
+                        SyncConstPtr(xs_sal[1].as_ptr()),
+                        SyncConstPtr(xs_sal[2].as_ptr()),
+                        SyncConstPtr(xs_sal[3].as_ptr()),
+                        SyncConstPtr(xs_sal[4].as_ptr()),
+                        SyncConstPtr(xs_sal[5].as_ptr()),
+                        SyncConstPtr(xs_sal[6].as_ptr()),
+                        SyncConstPtr(xs_sal[7].as_ptr()),
+                    ],
+                )),
+                _ => None,
+            };
+
+            if rows >= RAYON_ROW_SPLIT_THRESHOLD {
+                let mid = rows / 2;
+                rayon::join(
+                    || unsafe {
+                        i2s_b8_fused_row_chunk_avx2(
+                            w_base, cols, 0, mid, q_ptrs, scales, y_sums, out_triples, rr_ptr,
+                            lp_ptrs, dtr_pack, out_ptrs,
+                        );
+                    },
+                    || unsafe {
+                        i2s_b8_fused_row_chunk_avx2(
+                            w_base, cols, mid, rows, q_ptrs, scales, y_sums, out_triples, rr_ptr,
+                            lp_ptrs, dtr_pack, out_ptrs,
+                        );
+                    },
+                );
+            } else {
+                unsafe {
+                    i2s_b8_fused_row_chunk_avx2(
+                        w_base, cols, 0, rows, q_ptrs, scales, y_sums, out_triples, rr_ptr,
+                        lp_ptrs, dtr_pack, out_ptrs,
+                    );
+                }
             }
             return;
         }
     }
 
+    // Scalar fallback with identical fused semantics
     for l in 0..8 {
         i2s_matvec_scalar(w, x_qs[l], scales[l], y_sums[l], outs[l]);
+        let t_out = out_bank.map(|b| b.triple_for_phase(out_phases[l]));
+        if let Some(ref t) = t_out {
+            for r in 0..rows {
+                outs[l][r] *= t.sign_at(r);
+            }
+        }
+        if let Some(rr) = row_ratios {
+            for r in 0..rows {
+                outs[l][r] *= rr[r];
+            }
+        }
+        if let Some(gs) = lp_dst_gains {
+            for r in 0..rows {
+                outs[l][r] *= gs[l][r];
+            }
+        }
+        if let (Some(p), Some(xs_sal)) = (dtr, dtr_x_sal) {
+            let n_sal = p.salient_cols.len();
+            for r in 0..rows {
+                let mut delta =
+                    dtr_dot_addsub_scalar(&p.q2_trits[r * n_sal..(r + 1) * n_sal], &xs_sal[l])
+                        * p.s2_scales[r];
+                if let Some(ref t) = t_out {
+                    delta *= t.sign_at(r);
+                }
+                if let Some(gs) = lp_dst_gains {
+                    delta *= gs[l][r];
+                }
+                outs[l][r] += delta;
+            }
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn i2s_b8_matvec_avx2(
-    w: &PackedI2S,
-    x_qs: [&[i8]; 8],
+#[inline]
+unsafe fn dtr_row_batch8_avx2(
+    q2_row: *const i8,
+    s2: f32,
+    n_sal: usize,
+    x_sal_ptrs: [SyncConstPtr<f32>; 8],
+) -> [f32; 8] {
+    let zero_i = _mm256_setzero_si256();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    let mut acc4 = _mm256_setzero_ps();
+    let mut acc5 = _mm256_setzero_ps();
+    let mut acc6 = _mm256_setzero_ps();
+    let mut acc7 = _mm256_setzero_ps();
+
+    let mut j = 0usize;
+    while j + 8 <= n_sal {
+        let q8 = _mm_loadl_epi64(q2_row.add(j) as *const __m128i);
+        let q32 = _mm256_cvtepi8_epi32(q8);
+        let pos = _mm256_castsi256_ps(_mm256_cmpgt_epi32(q32, zero_i));
+        let neg = _mm256_castsi256_ps(_mm256_cmpgt_epi32(zero_i, q32));
+
+        let x0 = _mm256_loadu_ps(x_sal_ptrs[0].ptr().add(j));
+        acc0 = _mm256_sub_ps(_mm256_add_ps(acc0, _mm256_and_ps(x0, pos)), _mm256_and_ps(x0, neg));
+        let x1 = _mm256_loadu_ps(x_sal_ptrs[1].ptr().add(j));
+        acc1 = _mm256_sub_ps(_mm256_add_ps(acc1, _mm256_and_ps(x1, pos)), _mm256_and_ps(x1, neg));
+        let x2 = _mm256_loadu_ps(x_sal_ptrs[2].ptr().add(j));
+        acc2 = _mm256_sub_ps(_mm256_add_ps(acc2, _mm256_and_ps(x2, pos)), _mm256_and_ps(x2, neg));
+        let x3 = _mm256_loadu_ps(x_sal_ptrs[3].ptr().add(j));
+        acc3 = _mm256_sub_ps(_mm256_add_ps(acc3, _mm256_and_ps(x3, pos)), _mm256_and_ps(x3, neg));
+        let x4 = _mm256_loadu_ps(x_sal_ptrs[4].ptr().add(j));
+        acc4 = _mm256_sub_ps(_mm256_add_ps(acc4, _mm256_and_ps(x4, pos)), _mm256_and_ps(x4, neg));
+        let x5 = _mm256_loadu_ps(x_sal_ptrs[5].ptr().add(j));
+        acc5 = _mm256_sub_ps(_mm256_add_ps(acc5, _mm256_and_ps(x5, pos)), _mm256_and_ps(x5, neg));
+        let x6 = _mm256_loadu_ps(x_sal_ptrs[6].ptr().add(j));
+        acc6 = _mm256_sub_ps(_mm256_add_ps(acc6, _mm256_and_ps(x6, pos)), _mm256_and_ps(x6, neg));
+        let x7 = _mm256_loadu_ps(x_sal_ptrs[7].ptr().add(j));
+        acc7 = _mm256_sub_ps(_mm256_add_ps(acc7, _mm256_and_ps(x7, pos)), _mm256_and_ps(x7, neg));
+        j += 8;
+    }
+
+    let mut sums = [
+        hsum_ps_avx2(acc0),
+        hsum_ps_avx2(acc1),
+        hsum_ps_avx2(acc2),
+        hsum_ps_avx2(acc3),
+        hsum_ps_avx2(acc4),
+        hsum_ps_avx2(acc5),
+        hsum_ps_avx2(acc6),
+        hsum_ps_avx2(acc7),
+    ];
+    while j < n_sal {
+        let q = *q2_row.add(j);
+        if q > 0 {
+            for l in 0..8 {
+                sums[l] += *x_sal_ptrs[l].ptr().add(j);
+            }
+        } else if q < 0 {
+            for l in 0..8 {
+                sums[l] -= *x_sal_ptrs[l].ptr().add(j);
+            }
+        }
+        j += 1;
+    }
+    for l in 0..8 {
+        sums[l] *= s2;
+    }
+    sums
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn i2s_b8_fused_row_chunk_avx2(
+    w_base: SyncConstPtr<u8>,
+    cols: usize,
+    row_start: usize,
+    row_end: usize,
+    q_ptrs: [SyncConstPtr<i8>; 8],
     scales: [f32; 8],
     y_sums: [i32; 8],
-    outs: &mut [&mut [f32]; 8],
+    out_triples: Option<[(SyncConstPtr<u8>, SyncConstPtr<u8>, SyncConstPtr<u8>); 8]>,
+    row_ratios: Option<SyncConstPtr<f32>>,
+    lp_gains: Option<[SyncConstPtr<f32>; 8]>,
+    dtr_pack: Option<(SyncConstPtr<i8>, SyncConstPtr<f32>, usize, [SyncConstPtr<f32>; 8])>,
+    out_ptrs: [SyncMutPtr<f32>; 8],
 ) {
-    let rows = w.rows();
-    let cols = w.cols();
-    let row_bytes = w.row_bytes();
     let n_blocks = cols / I2S_BLOCK_WEIGHTS;
-    let w_base = w.raw_bytes().as_ptr();
-
-    let xp0 = x_qs[0].as_ptr();
-    let xp1 = x_qs[1].as_ptr();
-    let xp2 = x_qs[2].as_ptr();
-    let xp3 = x_qs[3].as_ptr();
-    let xp4 = x_qs[4].as_ptr();
-    let xp5 = x_qs[5].as_ptr();
-    let xp6 = x_qs[6].as_ptr();
-    let xp7 = x_qs[7].as_ptr();
+    let row_bytes = n_blocks * I2S_BLOCK_BYTES;
+    let wb = w_base.ptr();
+    let xp0 = q_ptrs[0].ptr();
+    let xp1 = q_ptrs[1].ptr();
+    let xp2 = q_ptrs[2].ptr();
+    let xp3 = q_ptrs[3].ptr();
+    let xp4 = q_ptrs[4].ptr();
+    let xp5 = q_ptrs[5].ptr();
+    let xp6 = q_ptrs[6].ptr();
+    let xp7 = q_ptrs[7].ptr();
 
     let mask_03 = _mm256_set1_epi8(0x03);
     let ones_i16 = _mm256_set1_epi16(1);
 
-    for r in 0..rows {
-        let w_row = w_base.add(r * row_bytes);
-        if r + 1 < rows {
-            _mm_prefetch(w_base.add((r + 1) * row_bytes) as *const i8, _MM_HINT_T0);
+    for r in row_start..row_end {
+        let w_row = wb.add(r * row_bytes);
+        if r + 1 < row_end {
+            _mm_prefetch(wb.add((r + 1) * row_bytes) as *const i8, _MM_HINT_T0);
         }
 
         let mut acc32 = [_mm256_setzero_si256(); 8];
+        let mut b = 0usize;
+        while b < n_blocks {
+            let chunk_end = (b + I2S_SAFE_I16_BLOCKS).min(n_blocks);
+            let mut a0 = _mm256_setzero_si256();
+            let mut a1 = _mm256_setzero_si256();
+            let mut a2 = _mm256_setzero_si256();
+            let mut a3 = _mm256_setzero_si256();
+            let mut a4 = _mm256_setzero_si256();
+            let mut a5 = _mm256_setzero_si256();
+            let mut a6 = _mm256_setzero_si256();
+            let mut a7 = _mm256_setzero_si256();
 
-        let mut chunk_start = 0usize;
-        while chunk_start < n_blocks {
-            let chunk_end = (chunk_start + I2S_SAFE_I16_BLOCKS).min(n_blocks);
-            let mut acc16_0 = _mm256_setzero_si256();
-            let mut acc16_1 = _mm256_setzero_si256();
-            let mut acc16_2 = _mm256_setzero_si256();
-            let mut acc16_3 = _mm256_setzero_si256();
-            let mut acc16_4 = _mm256_setzero_si256();
-            let mut acc16_5 = _mm256_setzero_si256();
-            let mut acc16_6 = _mm256_setzero_si256();
-            let mut acc16_7 = _mm256_setzero_si256();
-
-            let mut b = chunk_start;
             while b < chunk_end {
-                if b + 4 < n_blocks {
-                    _mm_prefetch(
-                        w_row.add((b + 4) * I2S_BLOCK_BYTES) as *const i8,
-                        _MM_HINT_T0,
-                    );
-                }
-
                 let raw = _mm256_loadu_si256(w_row.add(b * I2S_BLOCK_BYTES) as *const __m256i);
-                let q0 = _mm256_and_si256(_mm256_srli_epi16(raw, 6), mask_03);
-                let q1 = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask_03);
-                let q2 = _mm256_and_si256(_mm256_srli_epi16(raw, 2), mask_03);
-                let q3 = _mm256_and_si256(raw, mask_03);
+                let col_base = b * I2S_BLOCK_WEIGHTS;
 
-                let x_off = b * I2S_BLOCK_WEIGHTS;
-                acc16_0 = accum_lane_4q(q0, q1, q2, q3, xp0.add(x_off), acc16_0);
-                acc16_1 = accum_lane_4q(q0, q1, q2, q3, xp1.add(x_off), acc16_1);
-                acc16_2 = accum_lane_4q(q0, q1, q2, q3, xp2.add(x_off), acc16_2);
-                acc16_3 = accum_lane_4q(q0, q1, q2, q3, xp3.add(x_off), acc16_3);
-                acc16_4 = accum_lane_4q(q0, q1, q2, q3, xp4.add(x_off), acc16_4);
-                acc16_5 = accum_lane_4q(q0, q1, q2, q3, xp5.add(x_off), acc16_5);
-                acc16_6 = accum_lane_4q(q0, q1, q2, q3, xp6.add(x_off), acc16_6);
-                acc16_7 = accum_lane_4q(q0, q1, q2, q3, xp7.add(x_off), acc16_7);
+                // Spill-free 1-quarter-at-a-time schedule (<= 13 YMM live registers, ZERO stack spills)
+                let q0 = _mm256_and_si256(_mm256_srli_epi16(raw, 6), mask_03);
+                a0 = _mm256_add_epi16(a0, _mm256_maddubs_epi16(q0, _mm256_loadu_si256(xp0.add(col_base) as *const __m256i)));
+                a1 = _mm256_add_epi16(a1, _mm256_maddubs_epi16(q0, _mm256_loadu_si256(xp1.add(col_base) as *const __m256i)));
+                a2 = _mm256_add_epi16(a2, _mm256_maddubs_epi16(q0, _mm256_loadu_si256(xp2.add(col_base) as *const __m256i)));
+                a3 = _mm256_add_epi16(a3, _mm256_maddubs_epi16(q0, _mm256_loadu_si256(xp3.add(col_base) as *const __m256i)));
+                a4 = _mm256_add_epi16(a4, _mm256_maddubs_epi16(q0, _mm256_loadu_si256(xp4.add(col_base) as *const __m256i)));
+                a5 = _mm256_add_epi16(a5, _mm256_maddubs_epi16(q0, _mm256_loadu_si256(xp5.add(col_base) as *const __m256i)));
+                a6 = _mm256_add_epi16(a6, _mm256_maddubs_epi16(q0, _mm256_loadu_si256(xp6.add(col_base) as *const __m256i)));
+                a7 = _mm256_add_epi16(a7, _mm256_maddubs_epi16(q0, _mm256_loadu_si256(xp7.add(col_base) as *const __m256i)));
+
+                let q1 = _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask_03);
+                a0 = _mm256_add_epi16(a0, _mm256_maddubs_epi16(q1, _mm256_loadu_si256(xp0.add(col_base + 32) as *const __m256i)));
+                a1 = _mm256_add_epi16(a1, _mm256_maddubs_epi16(q1, _mm256_loadu_si256(xp1.add(col_base + 32) as *const __m256i)));
+                a2 = _mm256_add_epi16(a2, _mm256_maddubs_epi16(q1, _mm256_loadu_si256(xp2.add(col_base + 32) as *const __m256i)));
+                a3 = _mm256_add_epi16(a3, _mm256_maddubs_epi16(q1, _mm256_loadu_si256(xp3.add(col_base + 32) as *const __m256i)));
+                a4 = _mm256_add_epi16(a4, _mm256_maddubs_epi16(q1, _mm256_loadu_si256(xp4.add(col_base + 32) as *const __m256i)));
+                a5 = _mm256_add_epi16(a5, _mm256_maddubs_epi16(q1, _mm256_loadu_si256(xp5.add(col_base + 32) as *const __m256i)));
+                a6 = _mm256_add_epi16(a6, _mm256_maddubs_epi16(q1, _mm256_loadu_si256(xp6.add(col_base + 32) as *const __m256i)));
+                a7 = _mm256_add_epi16(a7, _mm256_maddubs_epi16(q1, _mm256_loadu_si256(xp7.add(col_base + 32) as *const __m256i)));
+
+                let q2 = _mm256_and_si256(_mm256_srli_epi16(raw, 2), mask_03);
+                a0 = _mm256_add_epi16(a0, _mm256_maddubs_epi16(q2, _mm256_loadu_si256(xp0.add(col_base + 64) as *const __m256i)));
+                a1 = _mm256_add_epi16(a1, _mm256_maddubs_epi16(q2, _mm256_loadu_si256(xp1.add(col_base + 64) as *const __m256i)));
+                a2 = _mm256_add_epi16(a2, _mm256_maddubs_epi16(q2, _mm256_loadu_si256(xp2.add(col_base + 64) as *const __m256i)));
+                a3 = _mm256_add_epi16(a3, _mm256_maddubs_epi16(q2, _mm256_loadu_si256(xp3.add(col_base + 64) as *const __m256i)));
+                a4 = _mm256_add_epi16(a4, _mm256_maddubs_epi16(q2, _mm256_loadu_si256(xp4.add(col_base + 64) as *const __m256i)));
+                a5 = _mm256_add_epi16(a5, _mm256_maddubs_epi16(q2, _mm256_loadu_si256(xp5.add(col_base + 64) as *const __m256i)));
+                a6 = _mm256_add_epi16(a6, _mm256_maddubs_epi16(q2, _mm256_loadu_si256(xp6.add(col_base + 64) as *const __m256i)));
+                a7 = _mm256_add_epi16(a7, _mm256_maddubs_epi16(q2, _mm256_loadu_si256(xp7.add(col_base + 64) as *const __m256i)));
+
+                let q3 = _mm256_and_si256(raw, mask_03);
+                a0 = _mm256_add_epi16(a0, _mm256_maddubs_epi16(q3, _mm256_loadu_si256(xp0.add(col_base + 96) as *const __m256i)));
+                a1 = _mm256_add_epi16(a1, _mm256_maddubs_epi16(q3, _mm256_loadu_si256(xp1.add(col_base + 96) as *const __m256i)));
+                a2 = _mm256_add_epi16(a2, _mm256_maddubs_epi16(q3, _mm256_loadu_si256(xp2.add(col_base + 96) as *const __m256i)));
+                a3 = _mm256_add_epi16(a3, _mm256_maddubs_epi16(q3, _mm256_loadu_si256(xp3.add(col_base + 96) as *const __m256i)));
+                a4 = _mm256_add_epi16(a4, _mm256_maddubs_epi16(q3, _mm256_loadu_si256(xp4.add(col_base + 96) as *const __m256i)));
+                a5 = _mm256_add_epi16(a5, _mm256_maddubs_epi16(q3, _mm256_loadu_si256(xp5.add(col_base + 96) as *const __m256i)));
+                a6 = _mm256_add_epi16(a6, _mm256_maddubs_epi16(q3, _mm256_loadu_si256(xp6.add(col_base + 96) as *const __m256i)));
+                a7 = _mm256_add_epi16(a7, _mm256_maddubs_epi16(q3, _mm256_loadu_si256(xp7.add(col_base + 96) as *const __m256i)));
+
                 b += 1;
             }
-
-            acc32[0] = _mm256_add_epi32(acc32[0], _mm256_madd_epi16(acc16_0, ones_i16));
-            acc32[1] = _mm256_add_epi32(acc32[1], _mm256_madd_epi16(acc16_1, ones_i16));
-            acc32[2] = _mm256_add_epi32(acc32[2], _mm256_madd_epi16(acc16_2, ones_i16));
-            acc32[3] = _mm256_add_epi32(acc32[3], _mm256_madd_epi16(acc16_3, ones_i16));
-            acc32[4] = _mm256_add_epi32(acc32[4], _mm256_madd_epi16(acc16_4, ones_i16));
-            acc32[5] = _mm256_add_epi32(acc32[5], _mm256_madd_epi16(acc16_5, ones_i16));
-            acc32[6] = _mm256_add_epi32(acc32[6], _mm256_madd_epi16(acc16_6, ones_i16));
-            acc32[7] = _mm256_add_epi32(acc32[7], _mm256_madd_epi16(acc16_7, ones_i16));
-            chunk_start = chunk_end;
+            acc32[0] = _mm256_add_epi32(acc32[0], _mm256_madd_epi16(a0, ones_i16));
+            acc32[1] = _mm256_add_epi32(acc32[1], _mm256_madd_epi16(a1, ones_i16));
+            acc32[2] = _mm256_add_epi32(acc32[2], _mm256_madd_epi16(a2, ones_i16));
+            acc32[3] = _mm256_add_epi32(acc32[3], _mm256_madd_epi16(a3, ones_i16));
+            acc32[4] = _mm256_add_epi32(acc32[4], _mm256_madd_epi16(a4, ones_i16));
+            acc32[5] = _mm256_add_epi32(acc32[5], _mm256_madd_epi16(a5, ones_i16));
+            acc32[6] = _mm256_add_epi32(acc32[6], _mm256_madd_epi16(a6, ones_i16));
+            acc32[7] = _mm256_add_epi32(acc32[7], _mm256_madd_epi16(a7, ones_i16));
         }
 
+        let dtr_vals = if let Some((q2_base, s2_base, n_sal, xs_sal)) = dtr_pack {
+            Some(dtr_row_batch8_avx2(
+                q2_base.ptr().add(r * n_sal),
+                *s2_base.ptr().add(r),
+                n_sal,
+                xs_sal,
+            ))
+        } else {
+            None
+        };
+
+        let rr = row_ratios.map(|p| *p.ptr().add(r));
+        let byte_idx = r >> 3;
+        let bit_shift = r & 7;
         for l in 0..8 {
-            outs[l][r] = ((hsum_epi32_avx2(acc32[l]) - y_sums[l]) as f32) * scales[l];
+            let mut val = ((hsum_epi32_avx2(acc32[l]) - y_sums[l]) as f32) * scales[l];
+            let sign_neg = if let Some(ot) = out_triples {
+                let (a0, a1, a2) = ot[l];
+                (((*a0.ptr().add(byte_idx) ^ *a1.ptr().add(byte_idx) ^ *a2.ptr().add(byte_idx))
+                    >> bit_shift)
+                    & 1)
+                    != 0
+            } else {
+                false
+            };
+            if sign_neg {
+                val = -val;
+            }
+            if let Some(ratio) = rr {
+                val *= ratio;
+            }
+            let gain = lp_gains.map(|gp| *gp[l].ptr().add(r));
+            if let Some(g) = gain {
+                val *= g;
+            }
+            if let Some(dv) = dtr_vals {
+                let mut delta = dv[l];
+                if sign_neg {
+                    delta = -delta;
+                }
+                if let Some(g) = gain {
+                    delta *= g;
+                }
+                val += delta;
+            }
+            *out_ptrs[l].ptr().add(r) = val;
         }
     }
 }
@@ -1603,7 +2001,10 @@ pub struct PackedBitcos {
     cols: usize,
     row_offsets: Vec<u64>,
     row_scales: Vec<f32>,
+    /// Wire byte stream PLUS 16 trailing zero guard bytes in RAM for branchless 16B loads.
     row_stream: Vec<u8>,
+    /// Exact logical wire byte length (`row_stream.len() == stream_len + 16`).
+    stream_len: usize,
     nnz: usize,
 }
 
@@ -1666,7 +2067,9 @@ impl PackedBitcos {
                 row_stream.extend_from_slice(&sign_buf[..sign_nbytes]);
             }
         }
-        row_offsets.push(row_stream.len() as u64);
+        let stream_len = row_stream.len();
+        row_offsets.push(stream_len as u64);
+        row_stream.resize(stream_len + 16, 0u8);
 
         Self {
             rows,
@@ -1674,6 +2077,7 @@ impl PackedBitcos {
             row_offsets,
             row_scales: row_scales.to_vec(),
             row_stream,
+            stream_len,
             nnz: total_nnz,
         }
     }
@@ -1693,16 +2097,12 @@ impl PackedBitcos {
         for r in 0..rows {
             let src = &weights[r * cols..(r + 1) * cols];
             let sum_abs: f64 = src.iter().map(|&v| (v as f64).abs()).sum();
-            let scale = if sum_abs == 0.0 {
-                0.0f32
-            } else {
-                (sum_abs / (cols as f64)) as f32
-            };
+            let scale = ((sum_abs / (cols as f64)) as f32).max(1e-8);
             row_scales[r] = scale;
-            let inv = if scale > 0.0 { 1.0f32 / scale } else { 0.0f32 };
+            let inv = 1.0f32 / scale;
             let dst = &mut trits[r * cols..(r + 1) * cols];
             for c in 0..cols {
-                dst[c] = quant_ternary_i8(src[c] * inv);
+                dst[c] = round_ties_even_i32(src[c] * inv).clamp(-1, 1) as i8;
             }
         }
 
@@ -1814,19 +2214,24 @@ impl PackedBitcos {
             }
         }
 
+        let stream_len = row_stream.len();
+        let mut padded_stream = row_stream;
+        padded_stream.resize(stream_len + 16, 0u8);
+
         Ok(Self {
             rows,
             cols,
             row_offsets,
             row_scales,
-            row_stream,
+            row_stream: padded_stream,
+            stream_len,
             nnz: total_nnz,
         })
     }
 
-    /// Serialize to exact `.pfrt` v2 `BITCOS` binary payload bytes.
+    /// Serialize to exact `.pfrt` v2 `BITCOS` binary payload bytes (excludes RAM guard bytes).
     pub fn to_raw_bytes(&self) -> Vec<u8> {
-        let total = (self.rows + 1) * 8 + self.rows * 4 + self.row_stream.len();
+        let total = (self.rows + 1) * 8 + self.rows * 4 + self.stream_len;
         let mut out = Vec::with_capacity(total);
         for &off in &self.row_offsets {
             out.extend_from_slice(&off.to_le_bytes());
@@ -1834,7 +2239,7 @@ impl PackedBitcos {
         for &sc in &self.row_scales {
             out.extend_from_slice(&sc.to_le_bytes());
         }
-        out.extend_from_slice(&self.row_stream);
+        out.extend_from_slice(&self.row_stream[..self.stream_len]);
         out
     }
 
@@ -1858,9 +2263,16 @@ impl PackedBitcos {
         &self.row_scales
     }
 
+    /// Exact logical wire byte stream (without the +16 RAM guard bytes).
     #[inline]
     pub fn row_stream(&self) -> &[u8] {
-        &self.row_stream
+        &self.row_stream[..self.stream_len]
+    }
+
+    #[inline]
+    fn row_stream_padded_ptr(&self) -> *const u8 {
+        debug_assert!(self.row_stream.len() >= self.stream_len + 16);
+        self.row_stream.as_ptr()
     }
 
     #[inline]
@@ -1871,7 +2283,7 @@ impl PackedBitcos {
     /// Total wire byte size including `row_offsets`, `row_scales`, and `row_stream`.
     #[inline]
     pub fn nbytes(&self) -> usize {
-        (self.rows + 1) * 8 + self.rows * 4 + self.row_stream.len()
+        (self.rows + 1) * 8 + self.rows * 4 + self.stream_len
     }
 
     /// Effective bits per weight of the packed `BITCOS` stream (`~1.0 + (1 - sparsity)`).
@@ -1881,7 +2293,7 @@ impl PackedBitcos {
         if total_w == 0 {
             return 0.0;
         }
-        (self.row_stream.len() * 8) as f64 / (total_w as f64)
+        (self.stream_len * 8) as f64 / (total_w as f64)
     }
 
     /// Total bits per weight including `row_offsets` and `row_scales` metadata.
@@ -1995,7 +2407,7 @@ unsafe fn bitmask32_to_i8_mask_avx2(mask: u32, shuf: __m256i, bit_mask: __m256i)
 /// Unpack one 128-weight `BITCOS` block into 4 AVX2 `u2 = q + 1 in {0, 1, 2}` vectors
 /// using BMI2 `_pdep_u64` + AVX2 mask expansion. Returns `(u0, u1, u2, u3, bytes_consumed)`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "bmi2")]
+#[target_feature(enable = "avx2", enable = "bmi2", enable = "popcnt")]
 #[inline]
 unsafe fn bitcos_unpack_block128_u2_bmi2_avx2(
     blk_ptr: *const u8,
@@ -2009,39 +2421,31 @@ unsafe fn bitcos_unpack_block128_u2_bmi2_avx2(
     let nnz_hi = mask_hi.count_ones();
     let sign_nbytes = ((nnz_lo + nnz_hi + 7) >> 3) as usize;
 
-    let mut tmp = [0u8; 16];
-    std::ptr::copy_nonoverlapping(blk_ptr.add(16), tmp.as_mut_ptr(), sign_nbytes);
-    let s0 = u64::from_le_bytes([
-        tmp[0], tmp[1], tmp[2], tmp[3], tmp[4], tmp[5], tmp[6], tmp[7],
-    ]);
-    let s1 = u64::from_le_bytes([
-        tmp[8], tmp[9], tmp[10], tmp[11], tmp[12], tmp[13], tmp[14], tmp[15],
-    ]);
+    // Branchless 16-byte unaligned load (memory-safe via PackedBitcos +16 RAM guard bytes).
+    let s0 = std::ptr::read_unaligned(blk_ptr.add(16) as *const u64).to_le();
+    let s1 = std::ptr::read_unaligned(blk_ptr.add(24) as *const u64).to_le();
 
     // BMI2 parallel bit deposit scatters compacted sign bits directly to non-zero weight slots.
     let pos_lo = _pdep_u64(s0, mask_lo);
-    let neg_lo = mask_lo ^ pos_lo;
-
     let signs_hi = extract_hi_signs(s0, s1, nnz_lo);
     let pos_hi = _pdep_u64(signs_hi, mask_hi);
-    let neg_hi = mask_hi ^ pos_hi;
 
-    // u2 = 1 + eq_neg - eq_pos, where eq_neg = -1 on q==-1 and eq_pos = -1 on q==+1.
-    let en0 = bitmask32_to_i8_mask_avx2(neg_lo as u32, shuf, bit_mask);
-    let ep0 = bitmask32_to_i8_mask_avx2(pos_lo as u32, shuf, bit_mask);
-    let u0 = _mm256_sub_epi8(_mm256_add_epi8(ones_i8, en0), ep0);
+    // u2 = (1 + mask_ff) - pos_ff - pos_ff -> {0 (-1), 1 (0), 2 (+1)} with zero extra XORs!
+    let m0 = bitmask32_to_i8_mask_avx2(mask_lo as u32, shuf, bit_mask);
+    let p0 = bitmask32_to_i8_mask_avx2(pos_lo as u32, shuf, bit_mask);
+    let u0 = _mm256_sub_epi8(_mm256_sub_epi8(_mm256_add_epi8(ones_i8, m0), p0), p0);
 
-    let en1 = bitmask32_to_i8_mask_avx2((neg_lo >> 32) as u32, shuf, bit_mask);
-    let ep1 = bitmask32_to_i8_mask_avx2((pos_lo >> 32) as u32, shuf, bit_mask);
-    let u1 = _mm256_sub_epi8(_mm256_add_epi8(ones_i8, en1), ep1);
+    let m1 = bitmask32_to_i8_mask_avx2((mask_lo >> 32) as u32, shuf, bit_mask);
+    let p1 = bitmask32_to_i8_mask_avx2((pos_lo >> 32) as u32, shuf, bit_mask);
+    let u1 = _mm256_sub_epi8(_mm256_sub_epi8(_mm256_add_epi8(ones_i8, m1), p1), p1);
 
-    let en2 = bitmask32_to_i8_mask_avx2(neg_hi as u32, shuf, bit_mask);
-    let ep2 = bitmask32_to_i8_mask_avx2(pos_hi as u32, shuf, bit_mask);
-    let u2 = _mm256_sub_epi8(_mm256_add_epi8(ones_i8, en2), ep2);
+    let m2 = bitmask32_to_i8_mask_avx2(mask_hi as u32, shuf, bit_mask);
+    let p2 = bitmask32_to_i8_mask_avx2(pos_hi as u32, shuf, bit_mask);
+    let u2 = _mm256_sub_epi8(_mm256_sub_epi8(_mm256_add_epi8(ones_i8, m2), p2), p2);
 
-    let en3 = bitmask32_to_i8_mask_avx2((neg_hi >> 32) as u32, shuf, bit_mask);
-    let ep3 = bitmask32_to_i8_mask_avx2((pos_hi >> 32) as u32, shuf, bit_mask);
-    let u3 = _mm256_sub_epi8(_mm256_add_epi8(ones_i8, en3), ep3);
+    let m3 = bitmask32_to_i8_mask_avx2((mask_hi >> 32) as u32, shuf, bit_mask);
+    let p3 = bitmask32_to_i8_mask_avx2((pos_hi >> 32) as u32, shuf, bit_mask);
+    let u3 = _mm256_sub_epi8(_mm256_sub_epi8(_mm256_add_epi8(ones_i8, m3), p3), p3);
 
     (u0, u1, u2, u3, BITCOS_BITMAP_BYTES + sign_nbytes)
 }
@@ -2161,7 +2565,10 @@ pub fn bitcos_matvec_prequant(
 
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi2") {
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("popcnt")
+        {
             unsafe {
                 bitcos_matvec_bmi2_avx2(w, x_q, x_scale, y_sum, out);
             }
@@ -2197,21 +2604,19 @@ fn bitcos_matvec_scalar(w: &PackedBitcos, x_q: &[i8], x_scale: f32, out: &mut [f
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "bmi2")]
-unsafe fn bitcos_matvec_bmi2_avx2(
-    w: &PackedBitcos,
-    x_q: &[i8],
+#[target_feature(enable = "avx2", enable = "bmi2", enable = "popcnt")]
+unsafe fn bitcos_matvec_chunk_bmi2_avx2(
+    stream_base: *const u8,
+    offsets: *const u64,
+    scales: *const f32,
+    n_blocks: usize,
+    row_start: usize,
+    row_end: usize,
+    x_base: *const i8,
     x_scale: f32,
     y_sum: i32,
-    out: &mut [f32],
+    out_ptr: *mut f32,
 ) {
-    let rows = w.rows();
-    let n_blocks = w.cols() / BITCOS_BLOCK_WEIGHTS;
-    let stream_base = w.row_stream().as_ptr();
-    let offsets = w.row_offsets();
-    let scales = w.row_scales();
-    let x_base = x_q.as_ptr();
-
     let shuf = _mm256_setr_epi8(
         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
         2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
@@ -2223,42 +2628,101 @@ unsafe fn bitcos_matvec_bmi2_avx2(
     let ones_i8 = _mm256_set1_epi8(1);
     let ones_i16 = _mm256_set1_epi16(1);
 
-    for r in 0..rows {
-        let mut cursor = offsets[r] as usize;
-        if r + 1 < rows {
+    for r in row_start..row_end {
+        let mut blk_ptr = stream_base.add(*offsets.add(r) as usize);
+        if r + 1 < row_end {
             _mm_prefetch(
-                stream_base.add(offsets[r + 1] as usize) as *const i8,
+                stream_base.add(*offsets.add(r + 1) as usize) as *const i8,
                 _MM_HINT_T0,
             );
         }
 
         let mut acc32 = _mm256_setzero_si256();
-        let mut chunk_start = 0usize;
-        while chunk_start < n_blocks {
-            let chunk_end = (chunk_start + I2S_SAFE_I16_BLOCKS).min(n_blocks);
+        let mut b = 0usize;
+        while b < n_blocks {
+            let chunk_end = (b + I2S_SAFE_I16_BLOCKS).min(n_blocks);
             let mut acc16 = _mm256_setzero_si256();
-            let mut b = chunk_start;
             while b < chunk_end {
-                let (u0, u1, u2, u3, consumed) = bitcos_unpack_block128_u2_bmi2_avx2(
-                    stream_base.add(cursor),
-                    shuf,
-                    bit_mask,
-                    ones_i8,
-                );
-                cursor += consumed;
+                let (u0, u1, u2, u3, consumed) =
+                    bitcos_unpack_block128_u2_bmi2_avx2(blk_ptr, shuf, bit_mask, ones_i8);
+                blk_ptr = blk_ptr.add(consumed);
                 let x_off = b * BITCOS_BLOCK_WEIGHTS;
                 acc16 = accum_lane_4q(u0, u1, u2, u3, x_base.add(x_off), acc16);
                 b += 1;
             }
             acc32 = _mm256_add_epi32(acc32, _mm256_madd_epi16(acc16, ones_i16));
-            chunk_start = chunk_end;
         }
-        out[r] = ((hsum_epi32_avx2(acc32) - y_sum) as f32) * (scales[r] * x_scale);
+        *out_ptr.add(r) = ((hsum_epi32_avx2(acc32) - y_sum) as f32) * (*scales.add(r) * x_scale);
     }
 }
 
-/// High-level `BITCOS` matvec with fused `quantize_act_i8_avx2`, optional `SC-CBB` input/output
-/// sign folding, and optional `LP-DST` per-pass diagonal output gain.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "bmi2", enable = "popcnt")]
+unsafe fn bitcos_matvec_bmi2_avx2(
+    w: &PackedBitcos,
+    x_q: &[i8],
+    x_scale: f32,
+    y_sum: i32,
+    out: &mut [f32],
+) {
+    let rows = w.rows();
+    let n_blocks = w.cols() / BITCOS_BLOCK_WEIGHTS;
+    let stream_base = SyncConstPtr(w.row_stream_padded_ptr());
+    let offsets = SyncConstPtr(w.row_offsets().as_ptr());
+    let scales = SyncConstPtr(w.row_scales().as_ptr());
+    let x_base = SyncConstPtr(x_q.as_ptr());
+    let out_ptr = SyncMutPtr(out.as_mut_ptr());
+
+    if rows >= RAYON_ROW_SPLIT_THRESHOLD {
+        let mid = rows / 2;
+        rayon::join(
+            || {
+                bitcos_matvec_chunk_bmi2_avx2(
+                    stream_base.ptr(),
+                    offsets.ptr(),
+                    scales.ptr(),
+                    n_blocks,
+                    0,
+                    mid,
+                    x_base.ptr(),
+                    x_scale,
+                    y_sum,
+                    out_ptr.ptr(),
+                );
+            },
+            || {
+                bitcos_matvec_chunk_bmi2_avx2(
+                    stream_base.ptr(),
+                    offsets.ptr(),
+                    scales.ptr(),
+                    n_blocks,
+                    mid,
+                    rows,
+                    x_base.ptr(),
+                    x_scale,
+                    y_sum,
+                    out_ptr.ptr(),
+                );
+            },
+        );
+    } else {
+        bitcos_matvec_chunk_bmi2_avx2(
+            stream_base.ptr(),
+            offsets.ptr(),
+            scales.ptr(),
+            n_blocks,
+            0,
+            rows,
+            x_base.ptr(),
+            x_scale,
+            y_sum,
+            out_ptr.ptr(),
+        );
+    }
+}
+
+/// High-level `BITCOS` matvec with fused `quantize_act_i8_avx2`, stack scratch up to `cols <= 12288`,
+/// optional `SC-CBB` input/output sign folding, and optional `LP-DST` per-pass diagonal output gain.
 pub fn bitcos_matvec(
     w: &PackedBitcos,
     x: &[f32],
@@ -2268,22 +2732,84 @@ pub fn bitcos_matvec(
     out: &mut [f32],
 ) {
     let cols = w.cols();
-    if cols <= 4096 {
-        let mut q_stack = [0i8; 4096];
-        let q_buf = &mut q_stack[..cols];
+    with_act_scratch(cols, |q_buf| {
         let stats = quantize_act_i8_avx2(x, in_triple, q_buf);
         bitcos_matvec_prequant(w, q_buf, stats.scale, stats.y_sum, out);
-    } else {
-        let mut q_buf = vec![0i8; cols];
-        let stats = quantize_act_i8_avx2(x, in_triple, &mut q_buf);
-        bitcos_matvec_prequant(w, &q_buf, stats.scale, stats.y_sum, out);
-    }
+    });
     if let Some(t_out) = out_triple {
         apply_sccbb_sign_out_avx2(out, t_out);
     }
     if let Some(gain) = lp_dst_gain {
         apply_lp_dst_gain_avx2(out, gain);
     }
+}
+
+/// Fused 8-lane loop-folded `BITCOS` matvec with guard-padded branchless BMI2 `_pdep_u64` +
+/// 1-quarter register-direct AVX2 decode-once-reuse-8×, stack scratch up to `cols <= 12288`,
+/// 2-thread `rayon::join` row split (`rows >= 512`), and single-pass fused `DTR-1%` + `SC-CBB` +
+/// `LP-DST` epilogue preserving literal `0.00e0` parity with 8x sequential `matvec_with_dtr`.
+#[allow(clippy::too_many_arguments)]
+pub fn bitcos_loopfold_b8_matvec_fused(
+    w: &PackedBitcos,
+    xs: [&[f32]; 8],
+    in_bank: Option<&ScCbbBank>,
+    in_phases: [usize; 8],
+    out_bank: Option<&ScCbbBank>,
+    out_phases: [usize; 8],
+    lp_dst_gains: Option<[&[f32]; 8]>,
+    dtr: Option<&DtrResidualPatch>,
+    mut outs: [&mut [f32]; 8],
+) {
+    let cols = w.cols();
+    let rows = w.rows();
+    for l in 0..8 {
+        assert_eq!(xs[l].len(), cols);
+        assert_eq!(outs[l].len(), rows);
+    }
+    if let Some(gs) = lp_dst_gains {
+        for l in 0..8 {
+            assert_eq!(gs[l].len(), rows);
+        }
+    }
+    if let Some(p) = dtr {
+        assert_eq!(p.rows, rows);
+        assert_eq!(p.in_cols, cols);
+    }
+
+    let mut stats = [QuantizedActStats {
+        scale: 0.0,
+        y_sum: 0,
+    }; 8];
+    let dtr_x_sal = dtr.map(|p| gather_dtr_x_sal_batch8(p, xs, in_bank, in_phases));
+
+    with_act_scratch(cols * 8, |q_all| {
+        for l in 0..8 {
+            let t_in = in_bank.map(|b| b.triple_for_phase(in_phases[l]));
+            stats[l] =
+                quantize_act_i8_avx2(xs[l], t_in.as_ref(), &mut q_all[l * cols..(l + 1) * cols]);
+        }
+        let q_refs: [&[i8]; 8] = [
+            &q_all[0..cols],
+            &q_all[cols..2 * cols],
+            &q_all[2 * cols..3 * cols],
+            &q_all[3 * cols..4 * cols],
+            &q_all[4 * cols..5 * cols],
+            &q_all[5 * cols..6 * cols],
+            &q_all[6 * cols..7 * cols],
+            &q_all[7 * cols..8 * cols],
+        ];
+        bitcos_b8_fused_dispatch(
+            w,
+            q_refs,
+            stats,
+            out_bank,
+            out_phases,
+            lp_dst_gains,
+            dtr,
+            dtr_x_sal.as_ref(),
+            &mut outs,
+        );
+    });
 }
 
 /// 8-lane loop-folded `BITCOS` matvec with BMI2 `_pdep_u64` + AVX2 decode-once-reuse-8×,
@@ -2296,73 +2822,22 @@ pub fn bitcos_loopfold_b8_matvec(
     out_bank: Option<&ScCbbBank>,
     out_phases: [usize; 8],
     lp_dst_gains: Option<[&[f32]; 8]>,
-    mut outs: [&mut [f32]; 8],
+    outs: [&mut [f32]; 8],
 ) {
-    let cols = w.cols();
-    let rows = w.rows();
-    for l in 0..8 {
-        assert_eq!(xs[l].len(), cols);
-        assert_eq!(outs[l].len(), rows);
-    }
-
-    let mut stats = [QuantizedActStats {
-        scale: 0.0,
-        y_sum: 0,
-    }; 8];
-
-    if cols <= 4096 {
-        let mut q_stack = [[0i8; 4096]; 8];
-        for l in 0..8 {
-            let t_in = in_bank.map(|b| b.triple_for_phase(in_phases[l]));
-            stats[l] = quantize_act_i8_avx2(xs[l], t_in.as_ref(), &mut q_stack[l][..cols]);
-        }
-        let q_refs: [&[i8]; 8] = [
-            &q_stack[0][..cols],
-            &q_stack[1][..cols],
-            &q_stack[2][..cols],
-            &q_stack[3][..cols],
-            &q_stack[4][..cols],
-            &q_stack[5][..cols],
-            &q_stack[6][..cols],
-            &q_stack[7][..cols],
-        ];
-        bitcos_b8_matvec_prequant(w, q_refs, stats, &mut outs);
-    } else {
-        let mut q_vecs = [
-            vec![0i8; cols],
-            vec![0i8; cols],
-            vec![0i8; cols],
-            vec![0i8; cols],
-            vec![0i8; cols],
-            vec![0i8; cols],
-            vec![0i8; cols],
-            vec![0i8; cols],
-        ];
-        for l in 0..8 {
-            let t_in = in_bank.map(|b| b.triple_for_phase(in_phases[l]));
-            stats[l] = quantize_act_i8_avx2(xs[l], t_in.as_ref(), &mut q_vecs[l]);
-        }
-        let q_refs: [&[i8]; 8] = [
-            &q_vecs[0], &q_vecs[1], &q_vecs[2], &q_vecs[3], &q_vecs[4], &q_vecs[5], &q_vecs[6],
-            &q_vecs[7],
-        ];
-        bitcos_b8_matvec_prequant(w, q_refs, stats, &mut outs);
-    }
-
-    if let Some(ob) = out_bank {
-        for l in 0..8 {
-            let t_out = ob.triple_for_phase(out_phases[l]);
-            apply_sccbb_sign_out_avx2(outs[l], &t_out);
-        }
-    }
-    if let Some(gains) = lp_dst_gains {
-        for l in 0..8 {
-            apply_lp_dst_gain_avx2(outs[l], gains[l]);
-        }
-    }
+    bitcos_loopfold_b8_matvec_fused(
+        w,
+        xs,
+        in_bank,
+        in_phases,
+        out_bank,
+        out_phases,
+        lp_dst_gains,
+        None,
+        outs,
+    );
 }
 
-/// Low-level 8-lane pre-quantized `BITCOS` matvec kernel.
+/// Low-level 8-lane pre-quantized `BITCOS` matvec kernel (guard-padded branchless AVX2+BMI2).
 pub fn bitcos_b8_matvec_prequant(
     w: &PackedBitcos,
     x_qs: [&[i8]; 8],
@@ -2375,114 +2850,365 @@ pub fn bitcos_b8_matvec_prequant(
         assert_eq!(x_qs[l].len(), cols);
         assert_eq!(outs[l].len(), rows);
     }
+    bitcos_b8_fused_dispatch(w, x_qs, stats, None, [0; 8], None, None, None, outs);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bitcos_b8_fused_dispatch(
+    w: &PackedBitcos,
+    x_qs: [&[i8]; 8],
+    stats: [QuantizedActStats; 8],
+    out_bank: Option<&ScCbbBank>,
+    out_phases: [usize; 8],
+    lp_dst_gains: Option<[&[f32]; 8]>,
+    dtr: Option<&DtrResidualPatch>,
+    dtr_x_sal: Option<&[Vec<f32>; 8]>,
+    outs: &mut [&mut [f32]; 8],
+) {
+    let rows = w.rows();
+    let cols = w.cols();
 
     #[cfg(target_arch = "x86_64")]
     {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("bmi2") {
-            unsafe {
-                bitcos_b8_matvec_bmi2_avx2(w, x_qs, stats, outs);
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("popcnt")
+        {
+            let stream_base = SyncConstPtr(w.row_stream_padded_ptr());
+            let offsets = SyncConstPtr(w.row_offsets().as_ptr());
+            let row_scales = SyncConstPtr(w.row_scales().as_ptr());
+            let q_ptrs = [
+                SyncConstPtr(x_qs[0].as_ptr()),
+                SyncConstPtr(x_qs[1].as_ptr()),
+                SyncConstPtr(x_qs[2].as_ptr()),
+                SyncConstPtr(x_qs[3].as_ptr()),
+                SyncConstPtr(x_qs[4].as_ptr()),
+                SyncConstPtr(x_qs[5].as_ptr()),
+                SyncConstPtr(x_qs[6].as_ptr()),
+                SyncConstPtr(x_qs[7].as_ptr()),
+            ];
+            let out_ptrs = [
+                SyncMutPtr(outs[0].as_mut_ptr()),
+                SyncMutPtr(outs[1].as_mut_ptr()),
+                SyncMutPtr(outs[2].as_mut_ptr()),
+                SyncMutPtr(outs[3].as_mut_ptr()),
+                SyncMutPtr(outs[4].as_mut_ptr()),
+                SyncMutPtr(outs[5].as_mut_ptr()),
+                SyncMutPtr(outs[6].as_mut_ptr()),
+                SyncMutPtr(outs[7].as_mut_ptr()),
+            ];
+            let act_scales = [
+                stats[0].scale,
+                stats[1].scale,
+                stats[2].scale,
+                stats[3].scale,
+                stats[4].scale,
+                stats[5].scale,
+                stats[6].scale,
+                stats[7].scale,
+            ];
+            let y_sums = [
+                stats[0].y_sum,
+                stats[1].y_sum,
+                stats[2].y_sum,
+                stats[3].y_sum,
+                stats[4].y_sum,
+                stats[5].y_sum,
+                stats[6].y_sum,
+                stats[7].y_sum,
+            ];
+            let out_triples = out_bank.map(|ob| {
+                let mut arr = [(
+                    SyncConstPtr(std::ptr::null::<u8>()),
+                    SyncConstPtr(std::ptr::null::<u8>()),
+                    SyncConstPtr(std::ptr::null::<u8>()),
+                ); 8];
+                for l in 0..8 {
+                    let t = ob.triple_for_phase(out_phases[l]);
+                    arr[l] = (
+                        SyncConstPtr(t.a0.as_ptr()),
+                        SyncConstPtr(t.a1.as_ptr()),
+                        SyncConstPtr(t.a2.as_ptr()),
+                    );
+                }
+                arr
+            });
+            let lp_ptrs = lp_dst_gains.map(|gs| {
+                [
+                    SyncConstPtr(gs[0].as_ptr()),
+                    SyncConstPtr(gs[1].as_ptr()),
+                    SyncConstPtr(gs[2].as_ptr()),
+                    SyncConstPtr(gs[3].as_ptr()),
+                    SyncConstPtr(gs[4].as_ptr()),
+                    SyncConstPtr(gs[5].as_ptr()),
+                    SyncConstPtr(gs[6].as_ptr()),
+                    SyncConstPtr(gs[7].as_ptr()),
+                ]
+            });
+            let dtr_pack = match (dtr, dtr_x_sal) {
+                (Some(p), Some(xs_sal)) => Some((
+                    SyncConstPtr(p.q2_trits.as_ptr()),
+                    SyncConstPtr(p.s2_scales.as_ptr()),
+                    p.salient_cols.len(),
+                    [
+                        SyncConstPtr(xs_sal[0].as_ptr()),
+                        SyncConstPtr(xs_sal[1].as_ptr()),
+                        SyncConstPtr(xs_sal[2].as_ptr()),
+                        SyncConstPtr(xs_sal[3].as_ptr()),
+                        SyncConstPtr(xs_sal[4].as_ptr()),
+                        SyncConstPtr(xs_sal[5].as_ptr()),
+                        SyncConstPtr(xs_sal[6].as_ptr()),
+                        SyncConstPtr(xs_sal[7].as_ptr()),
+                    ],
+                )),
+                _ => None,
+            };
+
+            if rows >= RAYON_ROW_SPLIT_THRESHOLD {
+                let mid = rows / 2;
+                rayon::join(
+                    || unsafe {
+                        bitcos_b8_fused_row_chunk_avx2(
+                            stream_base,
+                            offsets,
+                            row_scales,
+                            cols,
+                            0,
+                            mid,
+                            q_ptrs,
+                            act_scales,
+                            y_sums,
+                            out_triples,
+                            lp_ptrs,
+                            dtr_pack,
+                            out_ptrs,
+                        );
+                    },
+                    || unsafe {
+                        bitcos_b8_fused_row_chunk_avx2(
+                            stream_base,
+                            offsets,
+                            row_scales,
+                            cols,
+                            mid,
+                            rows,
+                            q_ptrs,
+                            act_scales,
+                            y_sums,
+                            out_triples,
+                            lp_ptrs,
+                            dtr_pack,
+                            out_ptrs,
+                        );
+                    },
+                );
+            } else {
+                unsafe {
+                    bitcos_b8_fused_row_chunk_avx2(
+                        stream_base,
+                        offsets,
+                        row_scales,
+                        cols,
+                        0,
+                        rows,
+                        q_ptrs,
+                        act_scales,
+                        y_sums,
+                        out_triples,
+                        lp_ptrs,
+                        dtr_pack,
+                        out_ptrs,
+                    );
+                }
             }
             return;
         }
     }
 
+    // Scalar fallback
     for l in 0..8 {
         bitcos_matvec_scalar(w, x_qs[l], stats[l].scale, outs[l]);
+        let t_out = out_bank.map(|b| b.triple_for_phase(out_phases[l]));
+        if let Some(ref t) = t_out {
+            for r in 0..rows {
+                outs[l][r] *= t.sign_at(r);
+            }
+        }
+        if let Some(gs) = lp_dst_gains {
+            for r in 0..rows {
+                outs[l][r] *= gs[l][r];
+            }
+        }
+        if let (Some(p), Some(xs_sal)) = (dtr, dtr_x_sal) {
+            let n_sal = p.salient_cols.len();
+            for r in 0..rows {
+                let mut delta =
+                    dtr_dot_addsub_scalar(&p.q2_trits[r * n_sal..(r + 1) * n_sal], &xs_sal[l])
+                        * p.s2_scales[r];
+                if let Some(ref t) = t_out {
+                    delta *= t.sign_at(r);
+                }
+                if let Some(gs) = lp_dst_gains {
+                    delta *= gs[l][r];
+                }
+                outs[l][r] += delta;
+            }
+        }
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "bmi2")]
-unsafe fn bitcos_b8_matvec_bmi2_avx2(
-    w: &PackedBitcos,
-    x_qs: [&[i8]; 8],
-    stats: [QuantizedActStats; 8],
-    outs: &mut [&mut [f32]; 8],
+#[target_feature(enable = "avx2", enable = "bmi2", enable = "popcnt")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn bitcos_b8_fused_row_chunk_avx2(
+    stream_base: SyncConstPtr<u8>,
+    row_offsets: SyncConstPtr<u64>,
+    row_scales: SyncConstPtr<f32>,
+    cols: usize,
+    row_start: usize,
+    row_end: usize,
+    q_ptrs: [SyncConstPtr<i8>; 8],
+    act_scales: [f32; 8],
+    y_sums: [i32; 8],
+    out_triples: Option<[(SyncConstPtr<u8>, SyncConstPtr<u8>, SyncConstPtr<u8>); 8]>,
+    lp_gains: Option<[SyncConstPtr<f32>; 8]>,
+    dtr_pack: Option<(SyncConstPtr<i8>, SyncConstPtr<f32>, usize, [SyncConstPtr<f32>; 8])>,
+    out_ptrs: [SyncMutPtr<f32>; 8],
 ) {
-    let rows = w.rows();
-    let n_blocks = w.cols() / BITCOS_BLOCK_WEIGHTS;
-    let stream_base = w.row_stream().as_ptr();
-    let offsets = w.row_offsets();
-    let row_scales = w.row_scales();
-
-    let xp0 = x_qs[0].as_ptr();
-    let xp1 = x_qs[1].as_ptr();
-    let xp2 = x_qs[2].as_ptr();
-    let xp3 = x_qs[3].as_ptr();
-    let xp4 = x_qs[4].as_ptr();
-    let xp5 = x_qs[5].as_ptr();
-    let xp6 = x_qs[6].as_ptr();
-    let xp7 = x_qs[7].as_ptr();
+    let n_blocks = cols / BITCOS_BLOCK_WEIGHTS;
+    let sb = stream_base.ptr();
+    let ro = row_offsets.ptr();
+    let rs = row_scales.ptr();
+    let xp0 = q_ptrs[0].ptr();
+    let xp1 = q_ptrs[1].ptr();
+    let xp2 = q_ptrs[2].ptr();
+    let xp3 = q_ptrs[3].ptr();
+    let xp4 = q_ptrs[4].ptr();
+    let xp5 = q_ptrs[5].ptr();
+    let xp6 = q_ptrs[6].ptr();
+    let xp7 = q_ptrs[7].ptr();
 
     let shuf = _mm256_setr_epi8(
         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
         2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
     );
-    let bit_mask = _mm256_setr_epi8(
-        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
-        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128,
-    );
+    let bit_mask = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
     let ones_i8 = _mm256_set1_epi8(1);
     let ones_i16 = _mm256_set1_epi16(1);
 
-    for r in 0..rows {
-        let mut cursor = offsets[r] as usize;
-        if r + 1 < rows {
-            _mm_prefetch(
-                stream_base.add(offsets[r + 1] as usize) as *const i8,
-                _MM_HINT_T0,
-            );
+    for r in row_start..row_end {
+        let mut blk_ptr = sb.add(*ro.add(r) as usize);
+        if r + 1 < row_end {
+            _mm_prefetch(sb.add(*ro.add(r + 1) as usize) as *const i8, _MM_HINT_T0);
         }
-
+        let r_scale = *rs.add(r);
         let mut acc32 = [_mm256_setzero_si256(); 8];
-        let mut chunk_start = 0usize;
-        while chunk_start < n_blocks {
-            let chunk_end = (chunk_start + I2S_SAFE_I16_BLOCKS).min(n_blocks);
-            let mut acc16_0 = _mm256_setzero_si256();
-            let mut acc16_1 = _mm256_setzero_si256();
-            let mut acc16_2 = _mm256_setzero_si256();
-            let mut acc16_3 = _mm256_setzero_si256();
-            let mut acc16_4 = _mm256_setzero_si256();
-            let mut acc16_5 = _mm256_setzero_si256();
-            let mut acc16_6 = _mm256_setzero_si256();
-            let mut acc16_7 = _mm256_setzero_si256();
 
-            let mut b = chunk_start;
+        let mut b = 0usize;
+        while b < n_blocks {
+            let chunk_end = (b + I2S_SAFE_I16_BLOCKS).min(n_blocks);
+            let mut a0 = _mm256_setzero_si256();
+            let mut a1 = _mm256_setzero_si256();
+            let mut a2 = _mm256_setzero_si256();
+            let mut a3 = _mm256_setzero_si256();
+            let mut a4 = _mm256_setzero_si256();
+            let mut a5 = _mm256_setzero_si256();
+            let mut a6 = _mm256_setzero_si256();
+            let mut a7 = _mm256_setzero_si256();
+
             while b < chunk_end {
-                let (u0, u1, u2, u3, consumed) = bitcos_unpack_block128_u2_bmi2_avx2(
-                    stream_base.add(cursor),
-                    shuf,
-                    bit_mask,
-                    ones_i8,
-                );
-                cursor += consumed;
-                let x_off = b * BITCOS_BLOCK_WEIGHTS;
-                acc16_0 = accum_lane_4q(u0, u1, u2, u3, xp0.add(x_off), acc16_0);
-                acc16_1 = accum_lane_4q(u0, u1, u2, u3, xp1.add(x_off), acc16_1);
-                acc16_2 = accum_lane_4q(u0, u1, u2, u3, xp2.add(x_off), acc16_2);
-                acc16_3 = accum_lane_4q(u0, u1, u2, u3, xp3.add(x_off), acc16_3);
-                acc16_4 = accum_lane_4q(u0, u1, u2, u3, xp4.add(x_off), acc16_4);
-                acc16_5 = accum_lane_4q(u0, u1, u2, u3, xp5.add(x_off), acc16_5);
-                acc16_6 = accum_lane_4q(u0, u1, u2, u3, xp6.add(x_off), acc16_6);
-                acc16_7 = accum_lane_4q(u0, u1, u2, u3, xp7.add(x_off), acc16_7);
+                let m0 = std::ptr::read_unaligned(blk_ptr as *const u64).to_le();
+                let m1 = std::ptr::read_unaligned(blk_ptr.add(8) as *const u64).to_le();
+                let c0 = m0.count_ones();
+                let c1 = m1.count_ones();
+                let sign_bytes = ((c0 + c1 + 7) >> 3) as usize;
+
+                // Branchless 16-byte unaligned load (memory-safe via +16 RAM guard bytes).
+                let s0 = std::ptr::read_unaligned(blk_ptr.add(16) as *const u64).to_le();
+                let s1 = std::ptr::read_unaligned(blk_ptr.add(24) as *const u64).to_le();
+                blk_ptr = blk_ptr.add(BITCOS_BITMAP_BYTES + sign_bytes);
+
+                let pos0 = _pdep_u64(s0, m0);
+                let s_hi = extract_hi_signs(s0, s1, c0);
+                let pos1 = _pdep_u64(s_hi, m1);
+
+                // Spill-free 1-quarter-at-a-time register-direct decode across all 8 lanes!
+                let col_base = b * BITCOS_BLOCK_WEIGHTS;
+                let quarters = [
+                    (m0 as u32, pos0 as u32, 0usize),
+                    ((m0 >> 32) as u32, (pos0 >> 32) as u32, 32usize),
+                    (m1 as u32, pos1 as u32, 64usize),
+                    ((m1 >> 32) as u32, (pos1 >> 32) as u32, 96usize),
+                ];
+                for &(mm, pp, off) in &quarters {
+                    let mf = bitmask32_to_i8_mask_avx2(mm, shuf, bit_mask);
+                    let pf = bitmask32_to_i8_mask_avx2(pp, shuf, bit_mask);
+                    let u2 = _mm256_sub_epi8(_mm256_sub_epi8(_mm256_add_epi8(ones_i8, mf), pf), pf);
+                    let cb = col_base + off;
+                    a0 = _mm256_add_epi16(a0, _mm256_maddubs_epi16(u2, _mm256_loadu_si256(xp0.add(cb) as *const __m256i)));
+                    a1 = _mm256_add_epi16(a1, _mm256_maddubs_epi16(u2, _mm256_loadu_si256(xp1.add(cb) as *const __m256i)));
+                    a2 = _mm256_add_epi16(a2, _mm256_maddubs_epi16(u2, _mm256_loadu_si256(xp2.add(cb) as *const __m256i)));
+                    a3 = _mm256_add_epi16(a3, _mm256_maddubs_epi16(u2, _mm256_loadu_si256(xp3.add(cb) as *const __m256i)));
+                    a4 = _mm256_add_epi16(a4, _mm256_maddubs_epi16(u2, _mm256_loadu_si256(xp4.add(cb) as *const __m256i)));
+                    a5 = _mm256_add_epi16(a5, _mm256_maddubs_epi16(u2, _mm256_loadu_si256(xp5.add(cb) as *const __m256i)));
+                    a6 = _mm256_add_epi16(a6, _mm256_maddubs_epi16(u2, _mm256_loadu_si256(xp6.add(cb) as *const __m256i)));
+                    a7 = _mm256_add_epi16(a7, _mm256_maddubs_epi16(u2, _mm256_loadu_si256(xp7.add(cb) as *const __m256i)));
+                }
                 b += 1;
             }
-
-            acc32[0] = _mm256_add_epi32(acc32[0], _mm256_madd_epi16(acc16_0, ones_i16));
-            acc32[1] = _mm256_add_epi32(acc32[1], _mm256_madd_epi16(acc16_1, ones_i16));
-            acc32[2] = _mm256_add_epi32(acc32[2], _mm256_madd_epi16(acc16_2, ones_i16));
-            acc32[3] = _mm256_add_epi32(acc32[3], _mm256_madd_epi16(acc16_3, ones_i16));
-            acc32[4] = _mm256_add_epi32(acc32[4], _mm256_madd_epi16(acc16_4, ones_i16));
-            acc32[5] = _mm256_add_epi32(acc32[5], _mm256_madd_epi16(acc16_5, ones_i16));
-            acc32[6] = _mm256_add_epi32(acc32[6], _mm256_madd_epi16(acc16_6, ones_i16));
-            acc32[7] = _mm256_add_epi32(acc32[7], _mm256_madd_epi16(acc16_7, ones_i16));
-            chunk_start = chunk_end;
+            acc32[0] = _mm256_add_epi32(acc32[0], _mm256_madd_epi16(a0, ones_i16));
+            acc32[1] = _mm256_add_epi32(acc32[1], _mm256_madd_epi16(a1, ones_i16));
+            acc32[2] = _mm256_add_epi32(acc32[2], _mm256_madd_epi16(a2, ones_i16));
+            acc32[3] = _mm256_add_epi32(acc32[3], _mm256_madd_epi16(a3, ones_i16));
+            acc32[4] = _mm256_add_epi32(acc32[4], _mm256_madd_epi16(a4, ones_i16));
+            acc32[5] = _mm256_add_epi32(acc32[5], _mm256_madd_epi16(a5, ones_i16));
+            acc32[6] = _mm256_add_epi32(acc32[6], _mm256_madd_epi16(a6, ones_i16));
+            acc32[7] = _mm256_add_epi32(acc32[7], _mm256_madd_epi16(a7, ones_i16));
         }
 
-        let r_scale = row_scales[r];
+        let dtr_vals = if let Some((q2_base, s2_base, n_sal, xs_sal)) = dtr_pack {
+            Some(dtr_row_batch8_avx2(
+                q2_base.ptr().add(r * n_sal),
+                *s2_base.ptr().add(r),
+                n_sal,
+                xs_sal,
+            ))
+        } else {
+            None
+        };
+
+        let byte_idx = r >> 3;
+        let bit_shift = r & 7;
         for l in 0..8 {
-            outs[l][r] =
-                ((hsum_epi32_avx2(acc32[l]) - stats[l].y_sum) as f32) * (r_scale * stats[l].scale);
+            let mut val =
+                ((hsum_epi32_avx2(acc32[l]) - y_sums[l]) as f32) * (r_scale * act_scales[l]);
+            let sign_neg = if let Some(ot) = out_triples {
+                let (a0, a1, a2) = ot[l];
+                (((*a0.ptr().add(byte_idx) ^ *a1.ptr().add(byte_idx) ^ *a2.ptr().add(byte_idx))
+                    >> bit_shift)
+                    & 1)
+                    != 0
+            } else {
+                false
+            };
+            if sign_neg {
+                val = -val;
+            }
+            let gain = lp_gains.map(|gp| *gp[l].ptr().add(r));
+            if let Some(g) = gain {
+                val *= g;
+            }
+            if let Some(dv) = dtr_vals {
+                let mut delta = dv[l];
+                if sign_neg {
+                    delta = -delta;
+                }
+                if let Some(g) = gain {
+                    delta *= g;
+                }
+                val += delta;
+            }
+            *out_ptrs[l].ptr().add(r) = val;
         }
     }
 }
@@ -2531,14 +3257,14 @@ impl PackedQ4G256 {
                         absmax = a;
                     }
                 }
-                let scale = absmax / 7.0f32;
-                let inv_scale = if scale > 0.0 { 1.0f32 / scale } else { 0.0f32 };
+                let scale = (absmax / 7.0f32).max(1e-8);
+                let inv_scale = 1.0f32 / scale;
                 data.extend_from_slice(&scale.to_le_bytes());
 
                 let mut i = 0usize;
                 while i < group_size {
-                    let q0 = (grp[i] * inv_scale).round().clamp(-7.0, 7.0) as i32;
-                    let q1 = (grp[i + 1] * inv_scale).round().clamp(-7.0, 7.0) as i32;
+                    let q0 = round_ties_even_i32(grp[i] * inv_scale).clamp(-7, 7);
+                    let q1 = round_ties_even_i32(grp[i + 1] * inv_scale).clamp(-7, 7);
                     let b = (((q0 + 8) & 0x0F) as u8) | ((((q1 + 8) & 0x0F) as u8) << 4);
                     data.push(b);
                     i += 2;
@@ -2896,12 +3622,12 @@ impl PackedQ6G256 {
                         absmax = a;
                     }
                 }
-                let scale = absmax / 31.0f32;
-                let inv_scale = if scale > 0.0 { 1.0f32 / scale } else { 0.0f32 };
+                let scale = (absmax / 31.0f32).max(1e-8);
+                let inv_scale = 1.0f32 / scale;
                 scales[r * groups_per_row + g] = scale;
                 let dst = &mut q_row[g * group_size..(g + 1) * group_size];
                 for i in 0..group_size {
-                    dst[i] = (grp[i] * inv_scale).round().clamp(-31.0, 31.0) as i8;
+                    dst[i] = round_ties_even_i32(grp[i] * inv_scale).clamp(-31, 31) as i8;
                 }
             }
         }
@@ -4229,6 +4955,22 @@ impl DtrResidualPatch {
         self.salient_cols.len()
     }
 
+    /// Pack pure `{-1, 0, +1}` DTR residual trits into 128-column-padded `I2_S` (`scale = 1.0`),
+    /// matching Python `export_pfrt_v2.py` (`pure_trits: true`, `logical_shape: [rows, n_sal]`)
+    /// bit-for-bit and avoiding the 16x F32 bloat on disk.
+    pub fn to_i2s_padded(&self) -> PackedI2S {
+        let n_sal = self.salient_cols.len();
+        let padded_cols = ((n_sal + I2S_BLOCK_WEIGHTS - 1) / I2S_BLOCK_WEIGHTS) * I2S_BLOCK_WEIGHTS;
+        let padded_cols = padded_cols.max(I2S_BLOCK_WEIGHTS);
+        let mut padded_trits = vec![0i8; self.rows * padded_cols];
+        for r in 0..self.rows {
+            let src = &self.q2_trits[r * n_sal..(r + 1) * n_sal];
+            let dst = &mut padded_trits[r * padded_cols..r * padded_cols + n_sal];
+            dst.copy_from_slice(src);
+        }
+        PackedI2S::pack_ternary(&padded_trits, self.rows, padded_cols, 1.0)
+    }
+
     /// Extra storage overhead in bits per weight over the base `[rows, in_cols]` matrix.
     pub fn extra_bpw(&self) -> f64 {
         let sal = self.salient_cols.len() as f64;
@@ -5051,6 +5793,154 @@ mod tests {
         }
         for l in 0..8 {
             assert_eq!(single_ys[l], batch_ys[l], "DTR batch8 lane {} parity mismatch", l);
+        }
+    }
+
+    #[test]
+    fn test_wave2_fused_loopfold_b8_i2s_and_bitcos_bit_exact_parity() {
+        let rows = 640usize; // > 512 to exercise rayon::join 2-thread row split
+        let cols = 512usize;
+        let mut rng = TestRng::new(0x55AA_7788);
+        let w_f32: Vec<f32> = (0..rows * cols).map(|_| rng.next_f32()).collect();
+        let (bc, patch) = DtrResidualPatch::quantize_from_f32(&w_f32, rows, cols, None, 0.0625, 32);
+        let i2s = bc.to_i2s();
+        let base_scale = i2s.scale();
+        let row_ratios: Vec<f32> = bc
+            .row_scales()
+            .iter()
+            .map(|&rs| if base_scale > 0.0 { rs / base_scale } else { 1.0 })
+            .collect();
+
+        // Verify DtrResidualPatch::to_i2s_padded bit-exact roundtrip
+        let q2_i2s = patch.to_i2s_padded();
+        assert_eq!(q2_i2s.rows(), rows);
+        assert_eq!(q2_i2s.cols() % 128, 0);
+        assert_eq!(q2_i2s.scale(), 1.0);
+        let n_sal = patch.num_salient_cols();
+        let mut row_buf = vec![0i8; q2_i2s.cols()];
+        for r in 0..rows {
+            q2_i2s.unpack_row_i8(r, &mut row_buf);
+            assert_eq!(&row_buf[..n_sal], &patch.q2_trits[r * n_sal..(r + 1) * n_sal]);
+        }
+
+        // Verify PackedBitcos wire roundtrip unaffected by +16 RAM guard bytes
+        let raw_bc = bc.to_raw_bytes();
+        assert_eq!(raw_bc.len(), bc.nbytes());
+        let bc_rt = PackedBitcos::from_raw_bytes(&raw_bc, rows, cols).expect("BITCOS roundtrip");
+        assert_eq!(bc_rt.to_raw_bytes(), raw_bc);
+
+        let in_bank = ScCbbBank::deterministic_rademacher(20, cols, 0xA1A1);
+        let out_bank = ScCbbBank::deterministic_rademacher(20, rows, 0xB2B2);
+        let xs8: Vec<Vec<f32>> = (0..8)
+            .map(|_| (0..cols).map(|_| rng.next_f32()).collect())
+            .collect();
+        let gs8: Vec<Vec<f32>> = (0..8)
+            .map(|_| (0..rows).map(|_| 0.5 + rng.next_f32().abs()).collect())
+            .collect();
+        let in_p = [3, 17, 31, 45, 59, 73, 87, 101];
+        let out_p = [5, 19, 33, 47, 61, 75, 89, 103];
+
+        // Reference: 8 sequential bitcos_matvec + add_dtr_residual_transformed_into
+        let mut ref_bc = vec![vec![0.0f32; rows]; 8];
+        let mut ref_i2s = vec![vec![0.0f32; rows]; 8];
+        for l in 0..8 {
+            let ti = in_bank.triple_for_phase(in_p[l]);
+            let to = out_bank.triple_for_phase(out_p[l]);
+            bitcos_matvec(&bc, &xs8[l], Some(&ti), Some(&to), Some(&gs8[l]), &mut ref_bc[l]);
+            patch.add_dtr_residual_transformed_into(
+                &xs8[l],
+                Some(&ti),
+                Some(&to),
+                Some(&gs8[l]),
+                &mut ref_bc[l],
+            );
+
+            i2s_matvec_f32(&i2s, &xs8[l], Some(&ti), Some(&to), &mut ref_i2s[l]);
+            apply_lp_dst_gain_avx2(&mut ref_i2s[l], &row_ratios);
+            apply_lp_dst_gain_avx2(&mut ref_i2s[l], &gs8[l]);
+            patch.add_dtr_residual_transformed_into(
+                &xs8[l],
+                Some(&ti),
+                Some(&to),
+                Some(&gs8[l]),
+                &mut ref_i2s[l],
+            );
+        }
+
+        // Fused BITCOS LoopFold-B8 + DTR + SC-CBB + LP-DST
+        let mut fused_bc = [
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+        ];
+        {
+            let [ref mut o0, ref mut o1, ref mut o2, ref mut o3, ref mut o4, ref mut o5, ref mut o6, ref mut o7] =
+                fused_bc;
+            bitcos_loopfold_b8_matvec_fused(
+                &bc,
+                [
+                    &xs8[0], &xs8[1], &xs8[2], &xs8[3], &xs8[4], &xs8[5], &xs8[6], &xs8[7],
+                ],
+                Some(&in_bank),
+                in_p,
+                Some(&out_bank),
+                out_p,
+                Some([
+                    &gs8[0], &gs8[1], &gs8[2], &gs8[3], &gs8[4], &gs8[5], &gs8[6], &gs8[7],
+                ]),
+                Some(&patch),
+                [o0, o1, o2, o3, o4, o5, o6, o7],
+            );
+        }
+
+        // Fused I2_S LoopFold-B8 + row_ratios + DTR + SC-CBB + LP-DST
+        let mut fused_i2s = [
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+            vec![0.0f32; rows],
+        ];
+        {
+            let [ref mut o0, ref mut o1, ref mut o2, ref mut o3, ref mut o4, ref mut o5, ref mut o6, ref mut o7] =
+                fused_i2s;
+            loopfold_b8_matvec_fused(
+                &i2s,
+                [
+                    &xs8[0], &xs8[1], &xs8[2], &xs8[3], &xs8[4], &xs8[5], &xs8[6], &xs8[7],
+                ],
+                Some(&in_bank),
+                in_p,
+                Some(&out_bank),
+                out_p,
+                Some(&row_ratios),
+                Some([
+                    &gs8[0], &gs8[1], &gs8[2], &gs8[3], &gs8[4], &gs8[5], &gs8[6], &gs8[7],
+                ]),
+                Some(&patch),
+                [o0, o1, o2, o3, o4, o5, o6, o7],
+            );
+        }
+
+        for l in 0..8 {
+            assert_eq!(
+                ref_bc[l], fused_bc[l],
+                "Fused BITCOS LoopFold-B8 lane {} failed literal 0.00e0 parity",
+                l
+            );
+            assert_eq!(
+                ref_i2s[l], fused_i2s[l],
+                "Fused I2_S LoopFold-B8 lane {} failed literal 0.00e0 parity",
+                l
+            );
         }
     }
 }

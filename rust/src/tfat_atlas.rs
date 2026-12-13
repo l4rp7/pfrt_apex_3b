@@ -20,7 +20,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::thread;
+use rayon::prelude::*;
 
 /// Primary `.tfat-v2` binary magic (`CONTRACT_APEX_V2.md` Section 3).
 pub const TFAT_MAGIC_V2: &[u8; 8] = b"TFAT\x02\x00\x00\x00";
@@ -1338,6 +1338,7 @@ impl TfatShard {
 pub struct ManifestShardEntry {
     pub shard_id: u32,
     pub filename: String,
+    pub lex_filename: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1597,17 +1598,25 @@ mod mini_json {
 pub fn parse_manifest_file<P: AsRef<Path>>(path: P) -> io::Result<TfatManifest> {
     let text = fs::read_to_string(path)?;
     let root = mini_json::parse(&text)?;
-    let format = root
+    let raw_format = root
         .get("format")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if format != "tfat-v2" {
+        .unwrap_or("");
+    let raw_schema = root
+        .get("schema")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let format = if raw_format == "tfat-v2" {
+        "tfat-v2".to_string()
+    } else if raw_format.is_empty() && raw_schema.starts_with("tfat_v2_semantic_fact_atlas") {
+        // Backward compatibility with legacy Python semantic fact atlas manifests
+        "tfat-v2".to_string()
+    } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("unsupported manifest format '{}'", format),
+            format!("unsupported manifest format '{}'", raw_format),
         ));
-    }
+    };
     let preset = root
         .get("preset")
         .and_then(|v| v.as_str())
@@ -1620,6 +1629,7 @@ pub fn parse_manifest_file<P: AsRef<Path>>(path: P) -> io::Result<TfatManifest> 
         as u32;
     let total_shards = root
         .get("total_shards")
+        .or_else(|| root.get("n_shards"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u32;
     let total_buckets = root
@@ -1644,9 +1654,14 @@ pub fn parse_manifest_file<P: AsRef<Path>>(path: P) -> io::Result<TfatManifest> 
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing filename"))?
                 .to_string();
+            let lex_filename = item
+                .get("lex_filename")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             shards.push(ManifestShardEntry {
                 shard_id: sid,
                 filename,
+                lex_filename,
             });
         }
     }
@@ -1670,6 +1685,7 @@ pub fn parse_manifest_file<P: AsRef<Path>>(path: P) -> io::Result<TfatManifest> 
 #[derive(Debug)]
 pub struct StaticAtlasTier {
     shards: Vec<TfatShard>,
+    lex_sidecars: Vec<Option<MmapLexSidecar>>,
     shard_id_to_idx: HashMap<u32, usize>,
     shard_slot_offsets: Vec<usize>,
     val_dim: usize,
@@ -1764,8 +1780,33 @@ impl StaticAtlasTier {
             None
         };
 
+        // Auto-mount optional zero-copy `FLX2` binary lexical sidecars (`facts_lex_XXXX.bin`)
+        let mut lex_sidecars: Vec<Option<MmapLexSidecar>> = Vec::with_capacity(shards.len());
+        for shard in &shards {
+            let sid = shard.shard_id();
+            let manifest_lex = manifest.as_ref().and_then(|m| {
+                m.shards
+                    .iter()
+                    .find(|e| e.shard_id == sid)
+                    .and_then(|e| e.lex_filename.as_ref())
+                    .map(|f| dir_path.join(f))
+            });
+            let default_lex = dir_path.join(format!("facts_lex_{:04}.bin", sid));
+            let lex_path = match manifest_lex {
+                Some(ref mp) if mp.is_file() => Some(mp.clone()),
+                _ if default_lex.is_file() => Some(default_lex),
+                _ => None,
+            };
+            let mounted = match lex_path {
+                Some(lp) => Some(MmapLexSidecar::open(&lp)?),
+                None => None,
+            };
+            lex_sidecars.push(mounted);
+        }
+
         Ok(Self {
             shards,
+            lex_sidecars,
             shard_id_to_idx,
             shard_slot_offsets,
             val_dim: expected_val_dim.unwrap_or(0),
@@ -1786,6 +1827,7 @@ impl StaticAtlasTier {
         shard_id_to_idx.insert(shard.shard_id(), 0);
         Self {
             shards: vec![shard],
+            lex_sidecars: vec![None],
             shard_id_to_idx,
             shard_slot_offsets: vec![0],
             val_dim,
@@ -1796,6 +1838,15 @@ impl StaticAtlasTier {
             rabitq_meta: None,
             bg_df: None,
         }
+    }
+
+    /// Look up the zero-copy `FLX2` lexical sidecar mounted for `shard_id`, if present.
+    #[inline]
+    pub fn lex_sidecar(&self, shard_id: u32) -> Option<&MmapLexSidecar> {
+        self.shard_id_to_idx
+            .get(&shard_id)
+            .and_then(|&idx| self.lex_sidecars.get(idx))
+            .and_then(|opt| opt.as_ref())
     }
 
     #[inline]
@@ -1850,7 +1901,7 @@ impl StaticAtlasTier {
     }
 
     /// Coarse-to-fine top-K search across all shards (uses 2-level `irq_super.bin` when loaded,
-    /// parallel `std::thread::scope` across shards otherwise, plus optional `rabitq_meta.bin` pruning).
+    /// parallel `rayon::par_iter` across shards otherwise, plus optional `rabitq_meta.bin` pruning).
     pub fn search(
         &self,
         query: &TfatKey256,
@@ -1878,20 +1929,10 @@ impl StaticAtlasTier {
         } else if self.shards.len() == 1 {
             self.shards[0].search(query, top_k, n_probe_per_shard)
         } else {
-            thread::scope(|s| {
-                let handles: Vec<_> = self
-                    .shards
-                    .iter()
-                    .map(|shard| s.spawn(move || shard.search(query, top_k, n_probe_per_shard)))
-                    .collect();
-                let mut merged = Vec::with_capacity(self.shards.len() * top_k);
-                for h in handles {
-                    if let Ok(mut part) = h.join() {
-                        merged.append(&mut part);
-                    }
-                }
-                merged
-            })
+            self.shards
+                .par_iter()
+                .flat_map(|shard| shard.search(query, top_k, n_probe_per_shard))
+                .collect()
         };
 
         // Optional RaBitQ lower-bound pruning when `rabitq_meta.bin` is mounted.
@@ -2350,6 +2391,1297 @@ impl AtlasQueryResult {
             self.had_conflict,
             cfg,
         )
+    }
+}
+
+// ============================================================================
+// 9B. Hybrid v2.6 Retrieval: Zero-Copy `FLX2` Lexical Sidecar, Stage-2 Verifier
+//     & Scale-Calibrated 2-Tier AA-Omniscience Gate (Bit-Exact with Python)
+// ============================================================================
+
+/// Magic for zero-copy O(1) `FLX2` binary lexical sidecar (`facts_lex_XXXX.bin`).
+pub const FLX2_MAGIC: &[u8; 8] = b"FLX2\x00\x00\x00\x00";
+pub const FLX2_VERSION: u32 = 1;
+pub const FLX2_HEADER_SIZE: usize = 32;
+pub const FLX2_ENTRY_SIZE: usize = 24;
+
+#[derive(Clone, Copy, Debug)]
+pub struct LexRecord<'a> {
+    pub fact_id: u32,
+    pub flags: u16,
+    pub entity: &'a str,
+    pub alias: &'a str,
+    pub relation: &'a str,
+    pub answer: &'a str,
+}
+
+/// Zero-copy POSIX `mmap` reader for `FLX2` binary lexical sidecars (`facts_lex_XXXX.bin`).
+pub struct MmapLexSidecar {
+    mmap: posix_mmap::MmapRegion,
+    n_slots: usize,
+    index_off: usize,
+    strings_off: usize,
+}
+
+impl fmt::Debug for MmapLexSidecar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MmapLexSidecar")
+            .field("n_slots", &self.n_slots)
+            .field("len_bytes", &self.mmap.len())
+            .finish()
+    }
+}
+
+impl MmapLexSidecar {
+    pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let mmap = posix_mmap::MmapRegion::map_file_readonly(&file)?;
+        let raw = mmap.as_slice();
+        if raw.len() < FLX2_HEADER_SIZE || &raw[0..8] != FLX2_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid FLX2 sidecar header",
+            ));
+        }
+        let version = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if version != FLX2_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported FLX2 version {}", version),
+            ));
+        }
+        let n_slots = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+        let index_off = u64::from_le_bytes([
+            raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
+        ]) as usize;
+        let strings_off = u64::from_le_bytes([
+            raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+        ]) as usize;
+        let need = index_off.saturating_add(n_slots.saturating_mul(FLX2_ENTRY_SIZE));
+        if need > raw.len() || strings_off > raw.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated FLX2 sidecar directory",
+            ));
+        }
+        Ok(Self {
+            mmap,
+            n_slots,
+            index_off,
+            strings_off,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.n_slots
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.n_slots == 0
+    }
+
+    #[inline]
+    pub fn get_fact_id(&self, slot_idx: usize) -> Option<u32> {
+        if slot_idx >= self.n_slots {
+            return None;
+        }
+        let raw = self.mmap.as_slice();
+        let off = self.index_off + slot_idx * FLX2_ENTRY_SIZE;
+        Some(u32::from_le_bytes([
+            raw[off],
+            raw[off + 1],
+            raw[off + 2],
+            raw[off + 3],
+        ]))
+    }
+
+    #[inline]
+    pub fn get(&self, slot_idx: usize) -> Option<LexRecord<'_>> {
+        if slot_idx >= self.n_slots {
+            return None;
+        }
+        let raw = self.mmap.as_slice();
+        let off = self.index_off + slot_idx * FLX2_ENTRY_SIZE;
+        let fact_id = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        let flags = u16::from_le_bytes([raw[off + 4], raw[off + 5]]);
+        let ent_l = u16::from_le_bytes([raw[off + 6], raw[off + 7]]) as usize;
+        let ali_l = u16::from_le_bytes([raw[off + 8], raw[off + 9]]) as usize;
+        let rel_l = u16::from_le_bytes([raw[off + 10], raw[off + 11]]) as usize;
+        let ans_l = u16::from_le_bytes([raw[off + 12], raw[off + 13]]) as usize;
+        let s_off = u64::from_le_bytes([
+            raw[off + 16],
+            raw[off + 17],
+            raw[off + 18],
+            raw[off + 19],
+            raw[off + 20],
+            raw[off + 21],
+            raw[off + 22],
+            raw[off + 23],
+        ]) as usize;
+
+        if s_off < self.strings_off {
+            return None;
+        }
+        let p0 = s_off;
+        let p1 = p0.checked_add(ent_l)?;
+        let p2 = p1.checked_add(ali_l)?;
+        let p3 = p2.checked_add(rel_l)?;
+        let p4 = p3.checked_add(ans_l)?;
+        if p4 > raw.len() {
+            return None;
+        }
+        let entity = std::str::from_utf8(&raw[p0..p1]).unwrap_or("");
+        let alias = if ali_l > 0 {
+            std::str::from_utf8(&raw[p1..p2]).unwrap_or("")
+        } else {
+            entity
+        };
+        let relation = std::str::from_utf8(&raw[p2..p3]).unwrap_or("");
+        let answer = std::str::from_utf8(&raw[p3..p4]).unwrap_or("");
+        Some(LexRecord {
+            fact_id,
+            flags,
+            entity,
+            alias,
+            relation,
+            answer,
+        })
+    }
+}
+
+/// Write a zero-copy `FLX2` binary lexical sidecar file (`facts_lex_XXXX.bin`).
+pub fn write_flx2_sidecar<P: AsRef<Path>>(
+    path: P,
+    rows: &[(u32, &str, &str, &str, &str)],
+) -> io::Result<usize> {
+    let n_slots = rows.len();
+    let index_off = FLX2_HEADER_SIZE as u64;
+    let strings_off = index_off + (n_slots as u64) * (FLX2_ENTRY_SIZE as u64);
+
+    let mut entries = Vec::with_capacity(n_slots * FLX2_ENTRY_SIZE);
+    let mut strings = Vec::new();
+    for &(fid, entity, alias_raw, relation, answer) in rows {
+        let ent_b = entity.as_bytes();
+        let ali_b = if alias_raw != entity {
+            alias_raw.as_bytes()
+        } else {
+            &[]
+        };
+        let rel_b = relation.as_bytes();
+        let ans_b = answer.as_bytes();
+
+        let ent_l = ent_b.len().min(u16::MAX as usize);
+        let ali_l = ali_b.len().min(u16::MAX as usize);
+        let rel_l = rel_b.len().min(u16::MAX as usize);
+        let ans_l = ans_b.len().min(160);
+
+        let str_off = strings_off + (strings.len() as u64);
+        strings.extend_from_slice(&ent_b[..ent_l]);
+        strings.extend_from_slice(&ali_b[..ali_l]);
+        strings.extend_from_slice(&rel_b[..rel_l]);
+        strings.extend_from_slice(&ans_b[..ans_l]);
+
+        entries.extend_from_slice(&fid.to_le_bytes());
+        entries.extend_from_slice(&0u16.to_le_bytes());
+        entries.extend_from_slice(&(ent_l as u16).to_le_bytes());
+        entries.extend_from_slice(&(ali_l as u16).to_le_bytes());
+        entries.extend_from_slice(&(rel_l as u16).to_le_bytes());
+        entries.extend_from_slice(&(ans_l as u16).to_le_bytes());
+        entries.extend_from_slice(&0u16.to_le_bytes());
+        entries.extend_from_slice(&str_off.to_le_bytes());
+    }
+
+    let mut hdr = Vec::with_capacity(FLX2_HEADER_SIZE);
+    hdr.extend_from_slice(FLX2_MAGIC);
+    hdr.extend_from_slice(&FLX2_VERSION.to_le_bytes());
+    hdr.extend_from_slice(&(n_slots as u32).to_le_bytes());
+    hdr.extend_from_slice(&index_off.to_le_bytes());
+    hdr.extend_from_slice(&strings_off.to_le_bytes());
+
+    let mut f = File::create(path)?;
+    f.write_all(&hdr)?;
+    f.write_all(&entries)?;
+    f.write_all(&strings)?;
+    Ok(hdr.len() + entries.len() + strings.len())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NumericStatus {
+    Neutral,
+    ExactMatch,
+    EntityConflict,
+    ClaimConflict,
+    UnmatchedQueryNum,
+}
+
+impl NumericStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NumericStatus::Neutral => "Neutral",
+            NumericStatus::ExactMatch => "ExactMatch",
+            NumericStatus::EntityConflict => "EntityConflict",
+            NumericStatus::ClaimConflict => "ClaimConflict",
+            NumericStatus::UnmatchedQueryNum => "UnmatchedQueryNum",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HybridDecision {
+    AnswerGrounded,
+    AnswerParametric,
+    AbstainUncertain,
+    ConflictRetract,
+}
+
+impl HybridDecision {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HybridDecision::AnswerGrounded => "AnswerGrounded",
+            HybridDecision::AnswerParametric => "AnswerParametric",
+            HybridDecision::AbstainUncertain => "AbstainUncertain",
+            HybridDecision::ConflictRetract => "ConflictRetract",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Stage2Verification {
+    pub stage2_score: f64,
+    pub entity_tok_f1: f64,
+    pub salient_recall: f64,
+    pub trigram_score: f64,
+    pub relation_sim: f64,
+    pub numeric_status: NumericStatus,
+    pub hard_conflict: bool,
+}
+
+const V26_STOPWORDS: &[&str] = &[
+    "the", "of", "in", "a", "an", "is", "are", "was", "were", "to", "for", "and", "or", "on", "at",
+    "by", "with", "from", "as", "what", "who", "when", "where", "why", "how", "vs", "about",
+    "into", "its", "that", "this",
+];
+
+const V26_GENERIC_HEADWORDS: &[&str] = &[
+    "constant", "theorem", "law", "rule", "number", "value", "formula", "equation", "principle",
+    "effect", "code", "status", "signal", "language", "programming", "system", "systems", "method",
+    "function", "model", "architecture", "version", "release", "date", "year", "definition",
+    "history", "city", "country", "river", "mountain", "mount", "lake", "ocean", "island", "war",
+    "battle", "treaty", "act", "university", "college", "company", "corporation", "theory",
+    "paradox", "algorithm", "protocol", "standard", "unit", "symbol", "element", "acid",
+    "protein", "gene", "virus", "disease", "syndrome", "point", "period", "launch", "landing",
+    "elevation", "capital", "atomic", "basis", "format", "layout", "width", "register", "order",
+    "ordering", "space", "telescope", "trench", "linux", "python", "rust", "http", "ieee", "git",
+    "sql",
+];
+
+const V26_REL_GROUPS: &[&[&str]] = &[
+    &["definition", "summary", "overview", "meaning", "description", "about", "function", "purpose"],
+    &["value", "exact", "si", "constant", "magnitude", "rate", "width", "number", "count", "depth"],
+    &["date", "year", "launch", "release", "released", "born", "founded", "established", "discovered", "published", "landing", "key_year", "initial"],
+    &["formula", "equation", "identity", "asymptotic", "rule", "basis", "assumption", "guarantee", "layout", "format", "isolation", "difference"],
+    &["creator", "author", "prover", "discoverer", "inventor", "founder"],
+    &["elevation", "height", "altitude", "depth", "deepest", "peak"],
+    &["capital", "city", "location", "country"],
+    &["atomic", "symbol", "period", "orbital", "orbit"],
+];
+
+const V26_ROMAN_TITLE_PREVS: &[&str] = &[
+    "war", "henry", "louis", "charles", "edward", "george", "richard", "pope", "part", "act",
+    "chapter", "tier", "phase", "stage", "world", "apollo", "voyager", "saturn", "falcon", "mark",
+    "type", "class",
+];
+
+const V26_SHORT_PREFIX_ALLOW: &[&str] = &[
+    "dict", "temp", "elev", "info", "math", "calc", "phys", "chem", "prog", "lang",
+];
+
+#[inline]
+fn v26_contains(list: &[&str], s: &str) -> bool {
+    list.iter().any(|&w| w == s)
+}
+
+fn v26_roman_val(w: &str) -> Option<&'static str> {
+    match w {
+        "i" => Some("1"),
+        "ii" => Some("2"),
+        "iii" => Some("3"),
+        "iv" => Some("4"),
+        "v" => Some("5"),
+        "vi" => Some("6"),
+        "vii" => Some("7"),
+        "viii" => Some("8"),
+        "ix" => Some("9"),
+        "x" => Some("10"),
+        "xi" => Some("11"),
+        "xii" => Some("12"),
+        "xiii" => Some("13"),
+        "xiv" => Some("14"),
+        "xv" => Some("15"),
+        _ => None,
+    }
+}
+
+fn v26_strip_possessive_lower(s: &str) -> String {
+    let low = s.to_lowercase();
+    let chars: Vec<char> = low.chars().collect();
+    let mut out = String::with_capacity(low.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if (ch == '\'' || ch == '\u{2019}') && i + 1 < chars.len() && chars[i + 1] == 's' {
+            let after_ok = i + 2 >= chars.len()
+                || !(chars[i + 2].is_ascii_alphanumeric() || chars[i + 2] == '_');
+            if after_ok {
+                i += 2;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn v26_alnum_tokens_raw(cleaned: &str) -> Vec<String> {
+    let mut toks = Vec::new();
+    let mut cur = String::new();
+    for b in cleaned.bytes() {
+        if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            cur.push(b as char);
+        } else if !cur.is_empty() {
+            toks.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        toks.push(cur);
+    }
+    toks
+}
+
+fn v26_tokenize_filtered(text: &str) -> Vec<String> {
+    let cleaned = v26_strip_possessive_lower(text);
+    v26_alnum_tokens_raw(&cleaned)
+        .into_iter()
+        .filter(|t| !v26_contains(V26_STOPWORDS, t))
+        .collect()
+}
+
+fn v26_simple_stem(tok: &str) -> String {
+    let n = tok.len();
+    if n >= 5 && tok.ends_with("ies") {
+        let mut s = tok[..n - 3].to_string();
+        s.push('y');
+        return s;
+    }
+    if n >= 5
+        && tok.ends_with("es")
+        && !(tok.ends_with("aes") || tok.ends_with("ees") || tok.ends_with("oes"))
+    {
+        return tok[..n - 2].to_string();
+    }
+    if n >= 4 && tok.ends_with('s') && !tok.ends_with("ss") {
+        return tok[..n - 1].to_string();
+    }
+    tok.to_string()
+}
+
+fn v26_token_weight(tok: &str) -> f64 {
+    if tok.bytes().any(|b| b.is_ascii_digit()) {
+        return 2.0;
+    }
+    if v26_contains(V26_GENERIC_HEADWORDS, tok) {
+        return 0.25;
+    }
+    if tok.len() == 1 {
+        return 1.0;
+    }
+    1.5
+}
+
+fn v26_tokens_match(qt: &str, ct: &str) -> bool {
+    if qt == ct {
+        return true;
+    }
+    let sq = v26_simple_stem(qt);
+    let sc = v26_simple_stem(ct);
+    if sq == sc {
+        return true;
+    }
+    if !qt.bytes().any(|b| b.is_ascii_digit()) && !ct.bytes().any(|b| b.is_ascii_digit()) {
+        let mn = sq.len().min(sc.len());
+        if mn >= 4 && (sq.starts_with(&sc) || sc.starts_with(&sq)) {
+            if mn >= 5
+                || v26_contains(V26_SHORT_PREFIX_ALLOW, &sq)
+                || v26_contains(V26_SHORT_PREFIX_ALLOW, &sc)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn v26_char_trigrams(tokens: &[String]) -> Vec<u32> {
+    let mut grams: Vec<u32> = Vec::with_capacity(tokens.len() * 6);
+    for t in tokens {
+        if t.is_empty() {
+            continue;
+        }
+        let mut padded = Vec::with_capacity(t.len() + 2);
+        padded.push(b'<');
+        padded.extend_from_slice(t.as_bytes());
+        padded.push(b'>');
+        let n = padded.len();
+        if n < 3 {
+            let mut key = 0u32;
+            for &b in &padded {
+                key = (key << 8) | (b as u32);
+            }
+            grams.push(key);
+        } else {
+            for i in 0..=(n - 3) {
+                let key = ((padded[i] as u32) << 16)
+                    | ((padded[i + 1] as u32) << 8)
+                    | (padded[i + 2] as u32);
+                grams.push(key);
+            }
+        }
+    }
+    grams.sort_unstable();
+    grams.dedup();
+    grams
+}
+
+fn v26_sorted_intersection_len(a: &[u32], b: &[u32]) -> usize {
+    let (mut i, mut j, mut count) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            count += 1;
+            i += 1;
+            j += 1;
+        } else if a[i] < b[j] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    count
+}
+
+fn v26_format_6g(val: f64) -> String {
+    if val == 0.0 {
+        return "0".to_string();
+    }
+    let abs = val.abs();
+    let exp = abs.log10().floor() as i32;
+    if exp < -4 || exp >= 6 {
+        let s = format!("{:.5e}", val);
+        if let Some(pos) = s.find('e') {
+            let mant = &s[..pos];
+            let exp_part = &s[pos + 1..];
+            let mant_trim = mant.trim_end_matches('0').trim_end_matches('.');
+            let exp_num: i32 = exp_part.parse().unwrap_or(0);
+            let sign = if exp_num >= 0 { "+" } else { "-" };
+            return format!("{}e{}{:02}", mant_trim, sign, exp_num.abs());
+        }
+        s
+    } else {
+        let decimals = (5 - exp).max(0) as usize;
+        let s = format!("{:.*}", decimals, val);
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s
+        }
+    }
+}
+
+fn v26_extract_numbers(text: &str, include_roman: bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let low = text.to_lowercase();
+    let b = low.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+
+    while i < n {
+        let prev_is_alnum = i > 0 && (b[i - 1].is_ascii_lowercase() || b[i - 1].is_ascii_digit());
+        if b[i].is_ascii_digit() && !prev_is_alnum {
+            let start = i;
+            while i < n && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            let first_len = i - start;
+            let mut comma_end = i;
+            if first_len <= 3 {
+                let mut j = i;
+                while j + 3 < n
+                    && b[j] == b','
+                    && b[j + 1].is_ascii_digit()
+                    && b[j + 2].is_ascii_digit()
+                    && b[j + 3].is_ascii_digit()
+                    && !(j + 4 < n && b[j + 4].is_ascii_digit())
+                {
+                    j += 4;
+                }
+                comma_end = j;
+            }
+            i = comma_end;
+            if i + 1 < n && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < n && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let save_e = i;
+            if i < n && b[i] == b'e' {
+                let mut j = i + 1;
+                if j < n && (b[j] == b'+' || b[j] == b'-') {
+                    j += 1;
+                }
+                let d0 = j;
+                while j < n && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > d0 {
+                    i = j;
+                } else {
+                    i = save_e;
+                }
+            }
+            let next_is_alnum = i < n && (b[i].is_ascii_lowercase() || b[i].is_ascii_digit());
+            if !next_is_alnum {
+                let raw: String = low[start..i].replace(',', "");
+                let norm = if raw.bytes().all(|c| c.is_ascii_digit()) {
+                    let trimmed = raw.trim_start_matches('0');
+                    if trimmed.is_empty() {
+                        "0".to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                } else if let Ok(val) = raw.parse::<f64>() {
+                    if val.fract() == 0.0 && !raw.contains('e') && !raw.contains('.') {
+                        format!("{}", val as i64)
+                    } else {
+                        v26_format_6g(val)
+                    }
+                } else {
+                    raw
+                };
+                if !out.iter().any(|x| x == &norm) {
+                    out.push(norm);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    if include_roman {
+        let cleaned = v26_strip_possessive_lower(text);
+        let raw_words = v26_alnum_tokens_raw(&cleaned);
+        for (idx, w) in raw_words.iter().enumerate() {
+            if let Some(rv) = v26_roman_val(w) {
+                if (w == "i" || w == "v" || w == "x")
+                    && (idx == 0 || !v26_contains(V26_ROMAN_TITLE_PREVS, &raw_words[idx - 1]))
+                {
+                    continue;
+                }
+                let rn = format!("roman:{}", rv);
+                if !out.iter().any(|x| x == &rn) {
+                    out.push(rn);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn v26_is_year_token(s: &str) -> bool {
+    if s.len() == 4 && s.bytes().all(|c| c.is_ascii_digit()) {
+        if let Ok(y) = s.parse::<u32>() {
+            return (1000..=2099).contains(&y);
+        }
+    }
+    false
+}
+
+fn v26_num_close(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.starts_with("roman:") || b.starts_with("roman:") {
+        return a == b;
+    }
+    if a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()) {
+        return a.trim_start_matches('0') == b.trim_start_matches('0');
+    }
+    let fa = match a.parse::<f64>() {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let fb = match b.parse::<f64>() {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if fa == 0.0 && fb == 0.0 {
+        return true;
+    }
+    if fa.fract() == 0.0 && fb.fract() == 0.0 {
+        return (fa as i128) == (fb as i128);
+    }
+    let denom = fa.abs().max(fb.abs()).max(1e-12);
+    (fa - fb).abs() / denom <= 1e-4
+}
+
+fn v26_relation_similarity(q_rel: &str, c_rel: &str) -> f64 {
+    let mut qt = v26_tokenize_filtered(q_rel);
+    let mut ct = v26_tokenize_filtered(c_rel);
+    qt.sort_unstable();
+    qt.dedup();
+    ct.sort_unstable();
+    ct.dedup();
+    if qt.is_empty() || ct.is_empty() {
+        return 0.5;
+    }
+    if qt.iter().any(|w| ct.iter().any(|c| c == w)) {
+        return 1.0;
+    }
+    for grp in V26_REL_GROUPS {
+        let q_in = qt.iter().any(|w| v26_contains(grp, w));
+        let c_in = ct.iter().any(|w| v26_contains(grp, w));
+        if q_in && c_in {
+            return 0.85;
+        }
+    }
+    let qg = v26_char_trigrams(&qt);
+    let cg = v26_char_trigrams(&ct);
+    if qg.is_empty() || cg.is_empty() {
+        return 0.0;
+    }
+    let inter = v26_sorted_intersection_len(&qg, &cg);
+    let union = qg.len() + cg.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        (inter as f64) / (union as f64)
+    }
+}
+
+fn v26_score_entity_pair(q_toks: &[String], c_toks: &[String]) -> (f64, f64, f64, usize) {
+    if q_toks.is_empty() || c_toks.is_empty() {
+        return (0.0, 0.0, 0.0, 0);
+    }
+    let q_w_total: f64 = q_toks.iter().map(|t| v26_token_weight(t)).sum();
+    let c_w_total: f64 = c_toks.iter().map(|t| v26_token_weight(t)).sum();
+
+    let mut q_matched_w = 0.0;
+    for qt in q_toks {
+        if c_toks.iter().any(|ct| v26_tokens_match(qt, ct)) {
+            q_matched_w += v26_token_weight(qt);
+        }
+    }
+    let mut c_matched_w = 0.0;
+    for ct in c_toks {
+        if q_toks.iter().any(|qt| v26_tokens_match(qt, ct)) {
+            c_matched_w += v26_token_weight(ct);
+        }
+    }
+
+    let p_w = q_matched_w / q_w_total.max(1e-8);
+    let r_w = c_matched_w / c_w_total.max(1e-8);
+    let tok_f1 = if (p_w + r_w) > 1e-8 {
+        2.0 * p_w * r_w / (p_w + r_w)
+    } else {
+        0.0
+    };
+
+    let q_salient: Vec<String> = q_toks
+        .iter()
+        .filter(|t| !v26_contains(V26_GENERIC_HEADWORDS, t))
+        .cloned()
+        .collect();
+    let c_salient: Vec<String> = c_toks
+        .iter()
+        .filter(|t| !v26_contains(V26_GENERIC_HEADWORDS, t))
+        .cloned()
+        .collect();
+
+    let salient_recall = if !q_salient.is_empty() {
+        let hits = q_salient
+            .iter()
+            .filter(|qt| c_toks.iter().any(|ct| v26_tokens_match(qt, ct)))
+            .count();
+        (hits as f64) / (q_salient.len() as f64)
+    } else {
+        p_w
+    };
+
+    let tg_q = if !q_salient.is_empty() {
+        &q_salient[..]
+    } else {
+        q_toks
+    };
+    let tg_c = if !c_salient.is_empty() {
+        &c_salient[..]
+    } else {
+        c_toks
+    };
+    let qg = v26_char_trigrams(tg_q);
+    let cg = v26_char_trigrams(tg_c);
+    let inter = v26_sorted_intersection_len(&qg, &cg);
+    let union = qg.len() + cg.len() - inter;
+    let jacc = if union > 0 {
+        (inter as f64) / (union as f64)
+    } else {
+        0.0
+    };
+    let cont = if !qg.is_empty() {
+        (inter as f64) / (qg.len() as f64)
+    } else {
+        0.0
+    };
+    let trigram_score = 0.65 * jacc + 0.35 * cont;
+
+    (tok_f1, salient_recall, trigram_score, q_salient.len())
+}
+
+/// Sub-millisecond deterministic Stage-2 lexical/entity + numeric/date verifier
+/// (bit-exact with `python/apex/fact_atlas_omniscience.py::verify_candidate_stage2`).
+pub fn verify_candidate_stage2(
+    query_entity: &str,
+    query_relation: &str,
+    cand_entity: &str,
+    cand_alias: &str,
+    cand_relation: &str,
+    cand_answer: &str,
+) -> Stage2Verification {
+    let q_toks = v26_tokenize_filtered(query_entity);
+    let c_ent_toks = v26_tokenize_filtered(cand_entity);
+    let (mut f1_e, mut sal_e, mut tg_e, n_sal) = v26_score_entity_pair(&q_toks, &c_ent_toks);
+
+    if !cand_alias.is_empty() && cand_alias.to_lowercase() != cand_entity.to_lowercase() {
+        let c_ali_toks = v26_tokenize_filtered(cand_alias);
+        let (f1_a, sal_a, tg_a, _) = v26_score_entity_pair(&q_toks, &c_ali_toks);
+        if (0.45 * f1_a + 0.30 * sal_a + 0.25 * tg_a) > (0.45 * f1_e + 0.30 * sal_e + 0.25 * tg_e)
+        {
+            f1_e = f1_a;
+            sal_e = sal_a;
+            tg_e = tg_a;
+        }
+    }
+
+    let rel_sim = v26_relation_similarity(query_relation, cand_relation);
+
+    let q_ent_nums = v26_extract_numbers(query_entity, true);
+    let q_rel_nums = v26_extract_numbers(query_relation, false);
+    let cand_ent_combo = format!("{} {}", cand_entity, cand_alias);
+    let c_ent_nums = v26_extract_numbers(&cand_ent_combo, true);
+    let c_rel_nums = v26_extract_numbers(cand_relation, false);
+    let c_ans_nums = v26_extract_numbers(cand_answer, false);
+
+    let mut num_status = NumericStatus::Neutral;
+    let mut hard_conflict = false;
+    let mut num_score = 1.0f64;
+    let mut exact_bonus = 0.0f64;
+
+    if !q_ent_nums.is_empty() {
+        if !c_ent_nums.is_empty() {
+            let all_ent_match = q_ent_nums
+                .iter()
+                .all(|qn| c_ent_nums.iter().any(|cn| v26_num_close(qn, cn)));
+            if all_ent_match {
+                num_status = NumericStatus::ExactMatch;
+                exact_bonus = 0.08;
+            } else {
+                let unmatched: Vec<&String> = q_ent_nums
+                    .iter()
+                    .filter(|qn| !c_ent_nums.iter().any(|cn| v26_num_close(qn, cn)))
+                    .collect();
+                if !c_ans_nums.is_empty()
+                    && unmatched
+                        .iter()
+                        .all(|qn| c_ans_nums.iter().any(|an| v26_num_close(qn, an)))
+                {
+                    num_status = NumericStatus::ExactMatch;
+                    exact_bonus = 0.06;
+                } else if unmatched.iter().any(|qn| v26_is_year_token(qn))
+                    && c_ans_nums.iter().any(|an| v26_is_year_token(an))
+                {
+                    num_status = NumericStatus::ClaimConflict;
+                    hard_conflict = true;
+                } else {
+                    num_status = NumericStatus::EntityConflict;
+                    hard_conflict = true;
+                }
+            }
+        } else if !c_ans_nums.is_empty() {
+            if q_ent_nums
+                .iter()
+                .all(|qn| c_ans_nums.iter().any(|an| v26_num_close(qn, an)))
+            {
+                num_status = NumericStatus::ExactMatch;
+                exact_bonus = 0.06;
+            } else {
+                num_status = NumericStatus::ClaimConflict;
+                hard_conflict = true;
+            }
+        } else {
+            num_status = NumericStatus::UnmatchedQueryNum;
+            num_score = 0.35;
+        }
+    }
+
+    if !hard_conflict && !q_rel_nums.is_empty() {
+        let claim_nums: Vec<&String> = q_rel_nums
+            .iter()
+            .filter(|qn| {
+                !c_ent_nums.iter().any(|cn| v26_num_close(qn, cn))
+                    && !c_rel_nums.iter().any(|rn| v26_num_close(qn, rn))
+            })
+            .collect();
+        if !claim_nums.is_empty() && !c_ans_nums.is_empty() {
+            if claim_nums
+                .iter()
+                .all(|qn| c_ans_nums.iter().any(|an| v26_num_close(qn, an)))
+            {
+                num_status = NumericStatus::ExactMatch;
+                exact_bonus = exact_bonus.max(0.08);
+            } else {
+                num_status = NumericStatus::ClaimConflict;
+                hard_conflict = true;
+            }
+        }
+    }
+
+    if hard_conflict {
+        return Stage2Verification {
+            stage2_score: 0.0,
+            entity_tok_f1: f1_e,
+            salient_recall: sal_e,
+            trigram_score: tg_e,
+            relation_sim: rel_sim,
+            numeric_status: num_status,
+            hard_conflict: true,
+        };
+    }
+
+    let entity_lex = 0.45 * f1_e + 0.30 * sal_e + 0.25 * tg_e;
+    let stage2_score = if n_sal > 0 && sal_e == 0.0 && tg_e < 0.40 {
+        (0.25 * entity_lex).min(0.15)
+    } else {
+        let mut raw = 0.80 * entity_lex + 0.12 * rel_sim + 0.08 * num_score + exact_bonus;
+        if num_status == NumericStatus::UnmatchedQueryNum {
+            raw *= 0.45;
+        }
+        if n_sal >= 2 && sal_e < 0.66 {
+            raw *= 0.45 * sal_e + 0.15;
+        }
+        raw.clamp(0.0, 1.0)
+    };
+
+    Stage2Verification {
+        stage2_score,
+        entity_tok_f1: f1_e,
+        salient_recall: sal_e,
+        trigram_score: tg_e,
+        relation_sim: rel_sim,
+        numeric_status: num_status,
+        hard_conflict: false,
+    }
+}
+
+/// Empirical correlated-null OOD Hamming floor (`59.0` @ 5.71M, `57.7` @ 10M, `54.1` @ 50M).
+#[inline]
+pub fn empirical_ood_floor_v26(total_slots: u64) -> f64 {
+    let ln_n = (total_slots.max(2) as f64).ln();
+    (94.0 - 2.25 * ln_n).clamp(52.0, 84.0)
+}
+
+/// Scale-calibrated Stage-1 `max_hamming` (`48` @ 5.71M, `47` @ 10M, `44` @ 50M).
+#[inline]
+pub fn recommended_max_hamming_v26(total_slots: u64, stage2_active: bool) -> u32 {
+    let ood_floor = empirical_ood_floor_v26(total_slots);
+    if stage2_active {
+        ((ood_floor - 10.5).floor() as i64).clamp(44, 64) as u32
+    } else {
+        ((ood_floor - 11.0).floor() as i64).clamp(42, 64) as u32
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HybridGateConfigV26 {
+    pub entropy_ref: f64,
+    pub w_entropy: f64,
+    pub w_logit_margin: f64,
+    pub w_loop_stability: f64,
+    pub loop_stability_ref: f64,
+    pub w_internal_logit: f64,
+    pub w_atlas_signal: f64,
+    pub gate_bias: f64,
+    pub answer_threshold: f64,
+    pub parametric_threshold: f64,
+    pub stage1_max_hamming: u32,
+    pub stage1_rescue_max_hamming: u32,
+    pub stage2_rescue_min_score: f64,
+    pub stage2_rescue_min_salient: f64,
+    pub stage2_rescue_min_margin: u32,
+    pub min_stage2_score: f64,
+    pub hamming_margin_ref: f64,
+    pub atlas_total_slots: u64,
+    pub allow_parametric: bool,
+}
+
+impl Default for HybridGateConfigV26 {
+    fn default() -> Self {
+        Self {
+            entropy_ref: 1.45,
+            w_entropy: 1.35,
+            w_logit_margin: 0.85,
+            w_loop_stability: 2.40,
+            loop_stability_ref: 0.82,
+            w_internal_logit: 0.80,
+            w_atlas_signal: 3.80,
+            gate_bias: -0.35,
+            answer_threshold: 0.54,
+            parametric_threshold: 0.64,
+            stage1_max_hamming: 48,
+            stage1_rescue_max_hamming: 68,
+            stage2_rescue_min_score: 0.84,
+            stage2_rescue_min_salient: 0.95,
+            stage2_rescue_min_margin: 10,
+            min_stage2_score: 0.55,
+            hamming_margin_ref: 4.0,
+            atlas_total_slots: 5_708_392,
+            allow_parametric: true,
+        }
+    }
+}
+
+impl HybridGateConfigV26 {
+    pub fn for_atlas_scale(total_slots: u64, allow_parametric: bool) -> Self {
+        let mut cfg = Self::default();
+        cfg.atlas_total_slots = total_slots.max(2);
+        cfg.stage1_max_hamming = recommended_max_hamming_v26(total_slots, true);
+        cfg.allow_parametric = allow_parametric;
+        cfg
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HybridGateOutputV26 {
+    pub decision: HybridDecision,
+    pub p_correct: f64,
+    pub expected_omniscience_ev: f64,
+    pub internal_score: f64,
+    pub atlas_signal: f64,
+    pub stage2_score: f64,
+    pub should_answer: bool,
+}
+
+/// Evaluate Hybrid v2.6 2-signal AA-Omniscience gate (bit-exact with Python `evaluate_omniscience_gate_v26`).
+pub fn evaluate_omniscience_gate_v26(
+    token_entropy: f64,
+    logit_margin: f64,
+    loop_cos_sim: f64,
+    atlas_min_hamming: u32,
+    atlas_second_hamming: u32,
+    atlas_confidence: f64,
+    stage2_score: f64,
+    salient_recall: f64,
+    had_conflict: bool,
+    cfg: &HybridGateConfigV26,
+) -> HybridGateOutputV26 {
+    if had_conflict {
+        return HybridGateOutputV26 {
+            decision: HybridDecision::ConflictRetract,
+            p_correct: 0.0,
+            expected_omniscience_ev: 0.0,
+            internal_score: 0.0,
+            atlas_signal: 0.0,
+            stage2_score,
+            should_answer: false,
+        };
+    }
+
+    let int_z = cfg.w_entropy * (cfg.entropy_ref - token_entropy)
+        + cfg.w_logit_margin * logit_margin
+        + cfg.w_loop_stability * (loop_cos_sim - cfg.loop_stability_ref);
+    let internal_score = gate_sigmoid(int_z);
+
+    let s2 = stage2_score.clamp(0.0, 1.0);
+    let sal = salient_recall.clamp(0.0, 1.0);
+    let d1 = atlas_min_hamming;
+    let hamming_gap = atlas_second_hamming.saturating_sub(d1);
+    let gap_factor = gate_sigmoid(0.25 * ((hamming_gap as f64) - cfg.hamming_margin_ref));
+    let conf_clamped = atlas_confidence.clamp(0.0, 1.0);
+
+    let tier1_pass = d1 <= cfg.stage1_max_hamming && s2 >= cfg.min_stage2_score;
+    let tier2_rescue = !tier1_pass
+        && d1 <= cfg.stage1_rescue_max_hamming
+        && s2 >= cfg.stage2_rescue_min_score
+        && sal >= cfg.stage2_rescue_min_salient
+        && hamming_gap >= cfg.stage2_rescue_min_margin;
+
+    let atlas_signal = if tier1_pass {
+        let h_null = empirical_ood_floor_v26(cfg.atlas_total_slots);
+        let prox = ((h_null + 8.0 - (d1 as f64)) / (h_null + 8.0).max(1.0)).clamp(0.25, 1.0);
+        let effective_gap = if s2 >= 0.78 {
+            gap_factor.max(0.85 * s2)
+        } else {
+            gap_factor
+        };
+        (0.55 * prox + 0.45 * conf_clamped) * effective_gap * s2.powf(1.15)
+    } else if tier2_rescue {
+        0.72 * conf_clamped * gap_factor * s2.powf(1.15)
+    } else {
+        0.0
+    };
+
+    let combined_z = cfg.w_internal_logit * gate_logit(internal_score)
+        + cfg.w_atlas_signal * atlas_signal
+        + cfg.gate_bias;
+    let p_correct = gate_sigmoid(combined_z);
+    let ev = 2.0 * p_correct - 1.0;
+
+    let atlas_strong = (tier1_pass || tier2_rescue) && atlas_signal >= 0.22;
+
+    if atlas_strong && p_correct >= cfg.answer_threshold {
+        return HybridGateOutputV26 {
+            decision: HybridDecision::AnswerGrounded,
+            p_correct,
+            expected_omniscience_ev: ev,
+            internal_score,
+            atlas_signal,
+            stage2_score: s2,
+            should_answer: true,
+        };
+    }
+    if cfg.allow_parametric && !atlas_strong && p_correct >= cfg.parametric_threshold {
+        return HybridGateOutputV26 {
+            decision: HybridDecision::AnswerParametric,
+            p_correct,
+            expected_omniscience_ev: ev,
+            internal_score,
+            atlas_signal,
+            stage2_score: s2,
+            should_answer: true,
+        };
+    }
+    HybridGateOutputV26 {
+        decision: HybridDecision::AbstainUncertain,
+        p_correct,
+        expected_omniscience_ev: ev,
+        internal_score,
+        atlas_signal,
+        stage2_score: s2,
+        should_answer: false,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HybridQueryResult {
+    pub best_hit: Option<AtlasHit>,
+    pub fact_id: Option<u32>,
+    pub entity: String,
+    pub alias: String,
+    pub relation: String,
+    pub answer: String,
+    pub min_hamming: u32,
+    pub second_hamming: u32,
+    pub hamming_margin: u32,
+    pub atlas_confidence: f64,
+    pub stage2: Option<Stage2Verification>,
+    pub gate: HybridGateOutputV26,
+}
+
+impl StaticAtlasTier {
+    /// End-to-end Hybrid v2.6 retrieval: Stage-1 SIMD+`rayon` top-K -> zero-copy `FLX2`
+    /// Stage-2 verification with `fact_id`-deduped margin -> calibrated 2-tier AA-Omniscience gate.
+    pub fn search_hybrid_v26(
+        &self,
+        query: &TfatKey256,
+        query_entity: &str,
+        query_relation: &str,
+        top_k: usize,
+        n_probe_per_shard: usize,
+        token_entropy: f64,
+        logit_margin: f64,
+        loop_cos_sim: f64,
+        cfg: &HybridGateConfigV26,
+    ) -> HybridQueryResult {
+        let hits = self.search(query, top_k.max(2), n_probe_per_shard);
+        if hits.is_empty() {
+            let gate = evaluate_omniscience_gate_v26(
+                token_entropy,
+                logit_margin,
+                loop_cos_sim,
+                KEY_BITS as u32,
+                KEY_BITS as u32,
+                0.0,
+                0.0,
+                0.0,
+                false,
+                cfg,
+            );
+            return HybridQueryResult {
+                best_hit: None,
+                fact_id: None,
+                entity: String::new(),
+                alias: String::new(),
+                relation: String::new(),
+                answer: String::new(),
+                min_hamming: KEY_BITS as u32,
+                second_hamming: KEY_BITS as u32,
+                hamming_margin: 0,
+                atlas_confidence: 0.0,
+                stage2: None,
+                gate,
+            };
+        }
+
+        struct ScoredCand {
+            hit: AtlasHit,
+            fact_id: u32,
+            entity: String,
+            alias: String,
+            relation: String,
+            answer: String,
+            ver: Stage2Verification,
+        }
+
+        let mut scored: Vec<ScoredCand> = Vec::with_capacity(hits.len());
+        let mut any_conflict = false;
+        let mut any_lex = false;
+
+        for hit in hits {
+            if let Some(lex) = self
+                .lex_sidecar(hit.shard_id)
+                .and_then(|sc| sc.get(hit.slot_idx as usize))
+            {
+                any_lex = true;
+                let ver = verify_candidate_stage2(
+                    query_entity,
+                    query_relation,
+                    lex.entity,
+                    lex.alias,
+                    lex.relation,
+                    lex.answer,
+                );
+                if ver.hard_conflict
+                    && ver.salient_recall >= 0.50
+                    && (hit.hamming as u32) <= cfg.stage1_rescue_max_hamming
+                {
+                    any_conflict = true;
+                }
+                scored.push(ScoredCand {
+                    hit,
+                    fact_id: lex.fact_id,
+                    entity: lex.entity.to_string(),
+                    alias: lex.alias.to_string(),
+                    relation: lex.relation.to_string(),
+                    answer: lex.answer.to_string(),
+                    ver,
+                });
+            } else {
+                // Graceful fallback when a shard has no FLX2 sidecar mounted
+                let ver = Stage2Verification {
+                    stage2_score: 0.70,
+                    entity_tok_f1: 0.70,
+                    salient_recall: 0.70,
+                    trigram_score: 0.70,
+                    relation_sim: 0.50,
+                    numeric_status: NumericStatus::Neutral,
+                    hard_conflict: false,
+                };
+                let fallback_fid = hit.slot_idx as u32;
+                scored.push(ScoredCand {
+                    hit,
+                    fact_id: fallback_fid,
+                    entity: String::new(),
+                    alias: String::new(),
+                    relation: String::new(),
+                    answer: String::new(),
+                    ver,
+                });
+            }
+        }
+
+        let mut best_idx = 0usize;
+        for i in 1..scored.len() {
+            let a = &scored[best_idx];
+            let b = &scored[i];
+            let a_t1 = !a.ver.hard_conflict
+                && (a.hit.hamming as u32) <= cfg.stage1_max_hamming
+                && a.ver.stage2_score >= cfg.min_stage2_score;
+            let b_t1 = !b.ver.hard_conflict
+                && (b.hit.hamming as u32) <= cfg.stage1_max_hamming
+                && b.ver.stage2_score >= cfg.min_stage2_score;
+            let a_rank = a.ver.stage2_score - 0.004 * (a.hit.hamming as f64);
+            let b_rank = b.ver.stage2_score - 0.004 * (b.hit.hamming as f64);
+            if (b_t1 && !a_t1) || (b_t1 == a_t1 && b_rank > a_rank) {
+                best_idx = i;
+            }
+        }
+
+        let best = &scored[best_idx];
+        let d1 = best.hit.hamming as u32;
+        let best_fid = best.fact_id;
+
+        // Compute `second_hamming` strictly against nearest distinct `fact_id`
+        let mut d2 = KEY_BITS as u32;
+        for c in &scored {
+            let distinct = if any_lex {
+                c.fact_id != best_fid
+            } else {
+                c.hit.shard_id != best.hit.shard_id || c.hit.slot_idx != best.hit.slot_idx
+            };
+            if distinct {
+                let cd = c.hit.hamming as u32;
+                if cd < d2 {
+                    d2 = cd;
+                }
+            }
+        }
+
+        let has_clean_verified = !best.ver.hard_conflict
+            && ((d1 <= cfg.stage1_max_hamming && best.ver.stage2_score >= cfg.min_stage2_score)
+                || (d1 <= cfg.stage1_rescue_max_hamming
+                    && best.ver.stage2_score >= cfg.stage2_rescue_min_score
+                    && best.ver.salient_recall >= cfg.stage2_rescue_min_salient));
+        let had_conflict = (!has_clean_verified) && any_conflict;
+
+        let margin = d2.saturating_sub(d1);
+        let conf = ((128.0 - (d1 as f64)) / 128.0).clamp(0.0, 1.0);
+        let gate = evaluate_omniscience_gate_v26(
+            token_entropy,
+            logit_margin,
+            loop_cos_sim,
+            d1,
+            d2,
+            conf,
+            best.ver.stage2_score,
+            best.ver.salient_recall,
+            had_conflict,
+            cfg,
+        );
+
+        HybridQueryResult {
+            best_hit: Some(best.hit.clone()),
+            fact_id: Some(best.fact_id),
+            entity: best.entity.clone(),
+            alias: best.alias.clone(),
+            relation: best.relation.clone(),
+            answer: best.answer.clone(),
+            min_hamming: d1,
+            second_hamming: d2,
+            hamming_margin: margin,
+            atlas_confidence: conf,
+            stage2: Some(best.ver.clone()),
+            gate,
+        }
     }
 }
 
@@ -3835,6 +5167,304 @@ mod tests {
         let out = evaluate_omniscience_gate(2.10, 0.40, 0.70, 82, 83, 0.35, false, &cfg);
         assert_eq!(out.decision, OmniscienceDecision::AbstainUncertain);
         assert!(!out.should_answer);
+    }
+
+    #[test]
+    fn test_manifest_dual_schema_and_legacy_compat() {
+        let dir = unique_tmp_dir("manifest_dual");
+        let dual_path = dir.join("manifest_dual.json");
+        fs::write(
+            &dual_path,
+            r#"{
+              "format": "tfat-v2",
+              "schema": "tfat_v2_semantic_fact_atlas_multishard",
+              "preset": "semantic_fact_bulk_streaming",
+              "total_shards": 2,
+              "n_shards": 2,
+              "total_slots": 500,
+              "total_buckets": 16,
+              "val_dim": 128,
+              "shards": [
+                {"shard_id": 0, "filename": "shard_0000.tfat", "lex_filename": "facts_lex_0000.bin"},
+                {"shard_id": 1, "filename": "shard_0001.tfat", "lex_filename": "facts_lex_0001.bin"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let m1 = parse_manifest_file(&dual_path).unwrap();
+        assert_eq!(m1.format, "tfat-v2");
+        assert_eq!(m1.total_shards, 2);
+        assert_eq!(
+            m1.shards[0].lex_filename.as_deref(),
+            Some("facts_lex_0000.bin")
+        );
+
+        let legacy_path = dir.join("manifest_legacy.json");
+        fs::write(
+            &legacy_path,
+            r#"{
+              "schema": "tfat_v2_semantic_fact_atlas_multishard",
+              "preset": "semantic_fact_bulk_streaming",
+              "n_shards": 1,
+              "total_slots": 100,
+              "total_buckets": 8,
+              "val_dim": 128,
+              "shards": [{"shard_id": 0, "filename": "shard_0000.tfat"}]
+            }"#,
+        )
+        .unwrap();
+        let m2 = parse_manifest_file(&legacy_path).unwrap();
+        assert_eq!(m2.format, "tfat-v2");
+        assert_eq!(m2.total_shards, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hybrid_v26_stage2_verifier_and_scale_law() {
+        assert!((empirical_ood_floor_v26(5_708_392) - 59.0).abs() < 0.05);
+        assert_eq!(recommended_max_hamming_v26(5_708_392, true), 48);
+        assert_eq!(recommended_max_hamming_v26(10_000_000, true), 47);
+        assert_eq!(recommended_max_hamming_v26(50_000_000, true), 44);
+
+        let v_exact = verify_candidate_stage2(
+            "Avogadro constant",
+            "exact SI value",
+            "Avogadro constant",
+            "N_A",
+            "exact SI value",
+            "6.02214076e23 mol^-1",
+        );
+        assert!(v_exact.stage2_score >= 0.95 && !v_exact.hard_conflict);
+
+        // False-friend zero-salient rejection
+        let v_ff = verify_candidate_stage2(
+            "Avogadro constant",
+            "exact SI value",
+            "Boltzmann constant",
+            "k_B",
+            "exact SI value",
+            "1.380649e-23 J/K",
+        );
+        assert!(v_ff.stage2_score <= 0.15 && !v_ff.hard_conflict);
+
+        // Compound false-friend penalty
+        let v_comp = verify_candidate_stage2(
+            "Stefan-Boltzmann constant",
+            "exact SI value",
+            "Boltzmann constant",
+            "k_B",
+            "exact SI value",
+            "1.380649e-23 J/K",
+        );
+        assert!(v_comp.stage2_score < 0.40 && !v_comp.hard_conflict);
+
+        // Wrong date/number claim conflict -> hard_conflict
+        let v_date = verify_candidate_stage2(
+            "Apollo 11",
+            "first Moon landing in 1968",
+            "Apollo 11",
+            "Apollo 11",
+            "first Moon landing date",
+            "July 20, 1969",
+        );
+        assert!(v_date.hard_conflict && v_date.numeric_status == NumericStatus::ClaimConflict);
+
+        // Exact integer mismatch (300000000 vs 299792458) -> hard_conflict
+        let v_int = verify_candidate_stage2(
+            "Speed of light in vacuum",
+            "is 300000000 m/s",
+            "Speed of light in vacuum",
+            "c",
+            "exact SI value",
+            "299,792,458 m/s",
+        );
+        assert!(v_int.hard_conflict && v_int.numeric_status == NumericStatus::ClaimConflict);
+
+        // Roman numeral conflict (World War I vs World War II)
+        let v_rom = verify_candidate_stage2(
+            "World War I",
+            "end year",
+            "World War II",
+            "WWII",
+            "end year",
+            "1945",
+        );
+        assert!(v_rom.hard_conflict && v_rom.numeric_status == NumericStatus::EntityConflict);
+
+        // Golden Python parity vector check (matches fact_atlas_omniscience.py::run_self_test)
+        let cfg = HybridGateConfigV26::default();
+        let g = evaluate_omniscience_gate_v26(
+            0.80,
+            2.40,
+            0.92,
+            24,
+            108,
+            0.8125,
+            v_exact.stage2_score,
+            v_exact.salient_recall,
+            false,
+            &cfg,
+        );
+        assert_eq!(g.decision, HybridDecision::AnswerGrounded);
+        assert!(
+            (g.p_correct - 0.992657).abs() < 1e-5,
+            "golden hybrid_v26 p_correct mismatch: {}",
+            g.p_correct
+        );
+    }
+
+    #[test]
+    fn test_flx2_sidecar_and_static_atlas_hybrid_v26_e2e() {
+        let dir = unique_tmp_dir("hybrid_v26_e2e");
+        let val_dim = 16usize;
+
+        // Deterministic keys with controlled Hamming distances:
+        // Shard 0: slot 0 = Apollo 11 (key=all 0x00), slot 1 = Apollo 12 (key=0xFF000000... -> d=8 from Apollo 11)
+        // Shard 1: slot 0 = Boltzmann constant (key=all 0xAA), slot 1 = Speed of light (key=all 0x55)
+        let k_apollo11 = [0x00u8; KEY_BYTES];
+        let mut k_apollo12 = [0x00u8; KEY_BYTES];
+        k_apollo12[0] = 0xFF;
+        k_apollo12[1] = 0xFF; // d = 16 bits from Apollo 11
+        let k_boltz = [0xAAu8; KEY_BYTES];
+        let k_light = [0x55u8; KEY_BYTES];
+
+        let make_shard = |sid: u32, keys: &[[u8; KEY_BYTES]]| {
+            let n_buckets = 1usize;
+            let n_slots = keys.len();
+            let dir_off = align64(HEADER_SIZE);
+            let cent_off = align64(dir_off + n_buckets * BUCKET_ENTRY_SIZE);
+            let keys_off = align64(cent_off + n_buckets * KEY_BYTES);
+            let vals_off = align64(keys_off + n_slots * KEY_BYTES);
+            let val_stride = val_dim / 4;
+            let file_size = align64(vals_off + n_slots * val_stride);
+            let mut buf = vec![0u8; file_size];
+            buf[0..8].copy_from_slice(TFAT_MAGIC_V2);
+            buf[8..12].copy_from_slice(&sid.to_le_bytes());
+            buf[12..16].copy_from_slice(&(n_buckets as u32).to_le_bytes());
+            buf[16..24].copy_from_slice(&(n_slots as u64).to_le_bytes());
+            buf[24..28].copy_from_slice(&(val_dim as u32).to_le_bytes());
+            buf[28..32].copy_from_slice(&VAL_ENCODING_TERNARY2.to_le_bytes());
+            // Bucket 0: offset=0, count=n_slots, scale_bits=1.0f32 (0x3F800000)
+            buf[dir_off..dir_off + 8].copy_from_slice(&0u64.to_le_bytes());
+            buf[dir_off + 8..dir_off + 12].copy_from_slice(&(n_slots as u32).to_le_bytes());
+            buf[dir_off + 12..dir_off + 16].copy_from_slice(&1.0f32.to_bits().to_le_bytes());
+            buf[cent_off..cent_off + KEY_BYTES].copy_from_slice(&keys[0]);
+            for (i, k) in keys.iter().enumerate() {
+                buf[keys_off + i * KEY_BYTES..keys_off + (i + 1) * KEY_BYTES].copy_from_slice(k);
+            }
+            fs::write(dir.join(format!("shard_{:04}.tfat", sid)), &buf).unwrap();
+        };
+
+        make_shard(0, &[k_apollo11, k_apollo12]);
+        make_shard(1, &[k_boltz, k_light]);
+
+        write_flx2_sidecar(
+            dir.join("facts_lex_0000.bin"),
+            &[
+                (101, "Apollo 11", "Apollo 11", "first Moon landing date", "July 20, 1969"),
+                (102, "Apollo 12", "Apollo 12", "second Moon landing date", "November 19, 1969"),
+            ],
+        )
+        .unwrap();
+        write_flx2_sidecar(
+            dir.join("facts_lex_0001.bin"),
+            &[
+                (201, "Boltzmann constant", "k_B", "exact SI value", "1.380649e-23 J/K"),
+                (202, "Speed of light in vacuum", "c", "exact SI value", "299,792,458 m/s"),
+            ],
+        )
+        .unwrap();
+
+        fs::write(
+            dir.join("manifest.json"),
+            r#"{
+              "format": "tfat-v2",
+              "preset": "hybrid_v26_test",
+              "total_shards": 2,
+              "total_buckets": 2,
+              "total_slots": 4,
+              "val_dim": 16,
+              "shards": [
+                {"shard_id": 0, "filename": "shard_0000.tfat", "lex_filename": "facts_lex_0000.bin"},
+                {"shard_id": 1, "filename": "shard_0001.tfat", "lex_filename": "facts_lex_0001.bin"}
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let tier = StaticAtlasTier::open_dir(&dir).unwrap();
+        assert!(tier.lex_sidecar(0).is_some() && tier.lex_sidecar(1).is_some());
+
+        let mut cfg = HybridGateConfigV26::default();
+        cfg.allow_parametric = false;
+
+        // 1. Exact Apollo 11 must AnswerGrounded even though sibling Apollo 12 is 16 bits away!
+        let r_apollo = tier.search_hybrid_v26(
+            &TfatKey256::from_bytes(k_apollo11),
+            "Apollo 11",
+            "first Moon landing date",
+            8,
+            4,
+            0.85,
+            2.0,
+            0.90,
+            &cfg,
+        );
+        assert_eq!(r_apollo.gate.decision, HybridDecision::AnswerGrounded);
+        assert_eq!(r_apollo.fact_id, Some(101));
+        assert_eq!(r_apollo.min_hamming, 0);
+        assert_eq!(r_apollo.hamming_margin, 16);
+
+        // 2. Wrong year claim on Apollo 11 -> ConflictRetract
+        let r_wrong_year = tier.search_hybrid_v26(
+            &TfatKey256::from_bytes(k_apollo11),
+            "Apollo 11",
+            "first Moon landing in 1968",
+            8,
+            4,
+            0.85,
+            2.0,
+            0.90,
+            &cfg,
+        );
+        assert_eq!(r_wrong_year.gate.decision, HybridDecision::ConflictRetract);
+        assert!(!r_wrong_year.gate.should_answer);
+
+        // 3. Tier-2 paraphrase rescue (d1 = 56 > 48, margin >= 10, exact entity match) -> AnswerGrounded
+        let mut k_light_noisy = k_light;
+        for b in k_light_noisy.iter_mut().take(7) {
+            *b ^= 0xFF; // 56 bits flipped -> d1 = 56, d2 >= 72 -> margin >= 16
+        }
+        let r_rescue = tier.search_hybrid_v26(
+            &TfatKey256::from_bytes(k_light_noisy),
+            "Speed of light in vacuum",
+            "exact SI value",
+            8,
+            4,
+            0.85,
+            2.0,
+            0.90,
+            &cfg,
+        );
+        assert_eq!(r_rescue.min_hamming, 56);
+        assert_eq!(r_rescue.gate.decision, HybridDecision::AnswerGrounded);
+
+        // 4. False-friend ("Avogadro constant" hitting Boltzmann key at d1 = 0) -> AbstainUncertain
+        let r_ff = tier.search_hybrid_v26(
+            &TfatKey256::from_bytes(k_boltz),
+            "Avogadro constant",
+            "exact SI value",
+            8,
+            4,
+            0.85,
+            2.0,
+            0.90,
+            &cfg,
+        );
+        assert_eq!(r_ff.gate.decision, HybridDecision::AbstainUncertain);
+        assert!(!r_ff.gate.should_answer);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

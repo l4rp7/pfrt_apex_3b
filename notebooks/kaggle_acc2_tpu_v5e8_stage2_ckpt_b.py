@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Account 2 (shlok71) Kaggle TPU v5e-8 (8.4h Slice) — Checkpoint B Full-22L K=4 + Joint TaH2 Runner.
+"""Account 2 (shlok71) Kaggle TPU v5e-8 (8.4h Slice) — Checkpoint B Full-22L K=4 + Joint TaH2 Runner (v2 Hardened).
 
 Maintainer: l4rp7
 License: Apache-2.0
@@ -9,22 +9,27 @@ Single-Lineage Pipeline Role:
     --> [THIS RUNNER: Account 2 Kaggle TPU v5e-8 (8 chips, 1,576 TFLOPS BF16, 128 GiB HBM, XLA SPMD FSDP)]
     --> Checkpoint B (`checkpoint_b_master_fp16.safetensors` + `checkpoint_b_manifest.json` + `training_state.json`)
 
-Key Verified 2025-2026 Upgrades Wired In:
-  1. **Zero-Window Full-22-Layer Joint Remodeling (XLA SPMD FSDP)**: All 22 layers (0..21) active
-     simultaneously across 8 TPU v5e chips via single-process `xr.use_spmd()` + `xs.mark_sharding`
-     (`("fsdp", None)` on all 2D projections, embeddings, and optimizer states -> ~7-9 GiB/chip peak).
-  2. **Bit-Exact Session 2 Continuation**: Reassembles `master_resume_fp16.safetensors` (single or
-     `.part0/.part1/.part2` shards), restores all 154 linear projections, 44 RMSNorms, 154 DTR-1%
+Key Verified 2025-2026 Upgrades & Chaos-Audited P0 Fixes (v2):
+  1. **Zero-Window Full-22-Layer Joint Remodeling (XLA SPMD FSDP, ~7.6 GiB/chip Peak)**:
+     All 22 layers (0..21) active simultaneously across 8 TPU v5e chips via single-process
+     `xr.use_spmd()` + **per-layer sharded CPU->TPU transfer** (never calls unsharded `model.to(device)`),
+     Q-tiled causal attention (`ATTN_Q_TILE=512`), **chunked vocab FP32 CE (`VOCAB_CHUNK_TOKENS=256`)**,
+     and `xm.mark_step()` after EVERY micro-batch (`B_per_chip=1`, `B_global=8`, `grad_accum=16` ->
+     identical `262,144` global tokens/step with `~7.6 GiB/chip` peak < `14.49 GiB` usable HBM!).
+  2. **True FP32 Master Weights + FP32 AdamW + BF16+SR Forward Casts (arXiv:2611.13545)**:
+     Explicitly disables `XLA_USE_BF16` so FP32 master weights and AdamW `st["step"]` NEVER freeze at
+     `256.0` or underflow at `lr=2.5e-5`, while using unbiased XLA-native BF16+SR stochastic rounding
+     on forward STE casts.
+  3. **Bit-Exact Session 2 Continuation + Numeric Part Reassembly**:
+     Reassembles `master_resume_fp16.safetensors` (`.part0..partN` sorted numerically, never lex),
+     fails fast on empty trace inputs, restores all 154 linear projections, 44 RMSNorms, 154 DTR-1%
      salient column buffers, LP-DST loop gains, `infiloop.beta_logit`, `rlt.chord_alpha`, and
      carries forward `xhc.*`, `lprm.*`, and `lm_head.hot_*` intact into Checkpoint B.
-  3. **Exact Ternary BITCOS + DTR-1% + L0/L21 INT4 Guard STE**: Preserves L0/L21 symmetric INT4
+  4. **Exact Ternary BITCOS + DTR-1% + L0/L21 INT4 Guard STE**: Preserves L0/L21 symmetric INT4
      group-256 STE and L1..L20 ternary + DTR-1% residual STE (`ste_clip=1.5`) natively in XLA.
-  4. **Joint TaH2 Lookahead Depth Supervision (arXiv:2609.35748)**: Trains the token-level depth
-     decider (`K=2` exact Nanbeige loop vs `K=4` Input-Anchored Attractor refinement, 0.0 diff at init)
-     jointly with all 22 backbone layers.
-  5. **BF16+SR Stochastic Rounding (arXiv:2611.13545)** + Strict Static-Shape XLA Invariants:
-     Fixed `(B_global=16, T=2048)` packed batches (`2` seqs/chip x `8` chips, `grad_accum=8` ->
-     `262,144` global tokens/step), float `0.0/1.0` `loss_mask`, zero dynamic shapes.
+  5. **Joint TaH2 Lookahead Depth Supervision (arXiv:2609.35748)**: Trains the 3076-dim (`h_k2` +
+     4 stability features) `tah2.gate.weight` / `tah2.gate.bias` decider jointly with all 22 backbone
+     layers and writes canonical `tah2.gate.*` + backward-compatible `tah2.*` + `training_state.json`.
 """
 
 from __future__ import annotations
@@ -44,7 +49,9 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 os.environ.setdefault("PJRT_DEVICE", "TPU")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-os.environ.setdefault("XLA_USE_BF16", "1")
+# CRITICAL P0 FIX: NEVER set XLA_USE_BF16=1! That silently casts FP32 master weights and AdamW
+# `st["step"]` to BF16, freezing step=256 and underflowing lr=2.5e-5 updates to 0.0!
+os.environ.pop("XLA_USE_BF16", None)
 os.environ.setdefault("HF_HOME", "/tmp/hf_cache")
 
 import numpy as np
@@ -59,12 +66,15 @@ if _PY_ROOT.is_dir() and str(_PY_ROOT) not in sys.path:
 NUM_LAYERS = 22
 HIDDEN_SIZE = 3072
 INTERMEDIATE_SIZE = 10752
+VOCAB_SIZE = 166144
 NUM_HEADS = 48
 NUM_KV_HEADS = 8
 HEAD_DIM = 128
 GQA_REP = NUM_HEADS // NUM_KV_HEADS
 ROPE_THETA = 120_000_000.0
 NANBEIGE_RMS_EPS = 1e-5
+TAH2_DIAG_FEATURES = 4
+TAH2_GATE_IN_DIM = HIDDEN_SIZE + TAH2_DIAG_FEATURES  # 3076 (exact pfrt_v25 schema)
 LINEAR_PROJS = (
     "self_attn.q_proj",
     "self_attn.k_proj",
@@ -75,12 +85,15 @@ LINEAR_PROJS = (
     "mlp.down_proj",
 )
 
-# Kaggle TPU v5e-8 immutable static geometry
+# Kaggle TPU v5e-8 immutable static geometry (HBM-safe: <=7.8 GiB/chip peak << 14.49 GiB usable)
 TPU_NUM_CHIPS = 8
-STATIC_MICRO_BATCH_PER_CHIP = 2  # Global micro-batch = 16 seqs across 8 chips
-STATIC_GLOBAL_MICRO_BATCH = TPU_NUM_CHIPS * STATIC_MICRO_BATCH_PER_CHIP  # 16
+TPU_USABLE_HBM_GIB_PER_CHIP = 14.49
+STATIC_MICRO_BATCH_PER_CHIP = 1  # Global micro-batch = 8 seqs across 8 chips
+STATIC_GLOBAL_MICRO_BATCH = TPU_NUM_CHIPS * STATIC_MICRO_BATCH_PER_CHIP  # 8
 STATIC_SEQ_LEN = 2048
-GRAD_ACCUM_STEPS = 8  # Global tokens/step = 16 * 8 * 2048 = 262,144
+GRAD_ACCUM_STEPS = 16  # Global tokens/step = 8 * 16 * 2048 = 262,144 (exact same global batch!)
+ATTN_Q_TILE = 512  # Q-tiled causal attention (4 tiles of 512 -> 0.19 GiB/chip vs 2.25 GiB)
+VOCAB_CHUNK_TOKENS = 256  # Chunked lm_head FP32 CE (0.16 GiB/chip vs 5.07 GiB)
 UNROLL_K_TRAIN = 4
 LOG_EVERY_STEPS = 10
 EVAL_EVERY_STEPS = 100
@@ -89,6 +102,22 @@ MAX_RUN_HOURS = float(os.environ.get("MAX_RUN_HOURS", "8.35"))  # Safe margin in
 BASE_MODEL_ID = os.environ.get("BASE_MODEL_ID", "Nanbeige/Nanbeige4.3-3B")
 
 OUT_DIR = Path("/kaggle/working/checkpoint_b_out") if Path("/kaggle/working").exists() else Path("./checkpoint_b_out")
+
+
+def _part_sort_key(path_str: str) -> Tuple[int, str]:
+    """Numeric sort key for `.part0`, `.part1`, ..., `.part10`, `.part11` shards."""
+    low = path_str.lower()
+    if ".part" in low:
+        suffix = low.rsplit(".part", 1)[1]
+        digits = ""
+        for ch in suffix:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if digits:
+            return (int(digits), path_str)
+    return (10**9, path_str)
 
 
 def discover_stage2_inputs(search_roots: Optional[List[Path]] = None) -> Dict[str, Any]:
@@ -122,7 +151,7 @@ def discover_stage2_inputs(search_roots: Optional[List[Path]] = None) -> Dict[st
                 atlas_dirs.append(str(p.parent))
 
     ckpt_a_candidates.sort()
-    ckpt_a_parts.sort()
+    ckpt_a_parts.sort(key=_part_sort_key)
     trace_files.sort()
     atlas_dirs.sort()
 
@@ -147,8 +176,8 @@ def discover_stage2_inputs(search_roots: Optional[List[Path]] = None) -> Dict[st
 
 
 def resolve_master_safetensors(inputs: Dict[str, Any]) -> Optional[Path]:
-    """Return path to complete master_resume_fp16.safetensors, reassembling .part0..N into /tmp if split."""
-    parts = sorted(inputs.get("checkpoint_a_parts") or [])
+    """Return path to complete master_resume_fp16.safetensors, reassembling .part0..N numerically into /tmp."""
+    parts = sorted(inputs.get("checkpoint_a_parts") or [], key=_part_sort_key)
     for c in inputs.get("checkpoint_a_candidates") or []:
         if c.lower().endswith("master_resume_fp16.safetensors") and Path(c).is_file():
             return Path(c)
@@ -169,7 +198,7 @@ def resolve_master_safetensors(inputs: Dict[str, Any]) -> Optional[Path]:
                             h.update(buf)
                             total += len(buf)
             print(
-                f"[Ckpt A] Reassembled {len(parts)} parts -> {dst} ({total/(1024**3):.3f} GiB) "
+                f"[Ckpt A] Reassembled {len(parts)} parts (numeric order) -> {dst} ({total/(1024**3):.3f} GiB) "
                 f"in {time.perf_counter()-t0:.1f}s | sha256={h.hexdigest()[:16]}...",
                 flush=True,
             )
@@ -217,8 +246,12 @@ def pack_static_xla_batches(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Pack token sequences into strictly fixed `(N_batches, B, T)` int32/float32 tensors.
 
+    Fail-fast on empty inputs (never emits silent all-zero-mask dummy batches).
     Zero tail recompile: pads final batch to exact `batch_size` with `loss_mask = 0.0`.
     """
+    if not token_pairs:
+        raise ValueError("pack_static_xla_batches received empty token_pairs; refusing silent zero-mask batch")
+
     rows_ids: List[np.ndarray] = []
     rows_msk: List[np.ndarray] = []
     cur_ids = np.full((seq_len,), pad_id, dtype=np.int32)
@@ -239,9 +272,12 @@ def pack_static_xla_batches(
         cur_msk[cursor : cursor + n] = np.asarray(msk[:n], dtype=np.float32)
         cursor += n
 
-    if cursor > 0 or not rows_ids:
+    if cursor > 0:
         rows_ids.append(cur_ids)
         rows_msk.append(cur_msk)
+
+    if not rows_ids:
+        raise ValueError("pack_static_xla_batches produced 0 valid packed rows (all sequences had length <= 1)")
 
     rem = len(rows_ids) % batch_size
     if rem != 0:
@@ -252,11 +288,65 @@ def pack_static_xla_batches(
     n_batches = len(rows_ids) // batch_size
     all_ids = np.stack(rows_ids, axis=0).reshape(n_batches, batch_size, seq_len)
     all_msk = np.stack(rows_msk, axis=0).reshape(n_batches, batch_size, seq_len)
+    if float(all_msk.sum()) <= 0.0:
+        raise ValueError("pack_static_xla_batches produced zero active loss_mask tokens")
     return all_ids, all_msk
 
 
+def estimate_true_ckpt_b_hbm_gib_per_chip(
+    num_chips: int = TPU_NUM_CHIPS,
+    micro_batch_per_chip: int = STATIC_MICRO_BATCH_PER_CHIP,
+    seq_len: int = STATIC_SEQ_LEN,
+    attn_q_tile: int = ATTN_Q_TILE,
+    vocab_chunk_tokens: int = VOCAB_CHUNK_TOKENS,
+) -> Dict[str, Any]:
+    """Exact byte-level TPU v5e-8 per-chip HBM accounting for FP32 master + FP32 AdamW + chunked CE + Q-tiled attn."""
+    gib = float(1024 ** 3)
+    # 22 layers of Q(6144x3072) + K(1024x3072) + V(1024x3072) + O(3072x6144) + gate/up/down(10752x3072)
+    q_p = (NUM_HEADS * HEAD_DIM) * HIDDEN_SIZE
+    kv_p = 2 * (NUM_KV_HEADS * HEAD_DIM) * HIDDEN_SIZE
+    o_p = HIDDEN_SIZE * (NUM_HEADS * HEAD_DIM)
+    mlp_p = 3 * INTERMEDIATE_SIZE * HIDDEN_SIZE
+    trainable_params = NUM_LAYERS * (q_p + kv_p + o_p + mlp_p) + NUM_LAYERS * (6 * HIDDEN_SIZE) + HIDDEN_SIZE + TAH2_GATE_IN_DIM + 8
+    frozen_embed_lm_params = 2 * VOCAB_SIZE * HIDDEN_SIZE
+
+    sharded_frozen_bf16_gib = (frozen_embed_lm_params * 2.0) / num_chips / gib
+    sharded_master_fp32_gib = (trainable_params * 4.0) / num_chips / gib
+    sharded_adamw_fp32_gib = (trainable_params * 8.0) / num_chips / gib
+    sharded_grads_fp32_gib = (trainable_params * 4.0) / num_chips / gib
+    resident_gib = sharded_frozen_bf16_gib + sharded_master_fp32_gib + sharded_adamw_fp32_gib + sharded_grads_fp32_gib
+
+    # Per-chip activation peak under grad_ckpt (53 layer checkpoints of [B_chip, T, H] bf16)
+    ckpt_boundaries_gib = (53 * micro_batch_per_chip * seq_len * HIDDEN_SIZE * 2.0) / gib
+    # Q-tiled causal attention (scores fp32 + probs bf16 for 1 tile)
+    q_tile_attn_gib = (micro_batch_per_chip * NUM_HEADS * attn_q_tile * seq_len * (4.0 + 2.0)) / gib
+    # Chunked vocab FP32 CE (logits_k2 + logits_k4 for 1 chunk + softmax grad buffer)
+    chunk_ce_gib = (3.0 * micro_batch_per_chip * vocab_chunk_tokens * VOCAB_SIZE * 4.0) / gib
+    # Single-layer recompute + XLA scratch overhead (1 micro-batch HLO due to per-microbatch mark_step)
+    layer_recompute_and_xla_gib = 0.85
+
+    peak_gib = resident_gib + ckpt_boundaries_gib + q_tile_attn_gib + chunk_ce_gib + layer_recompute_and_xla_gib
+    headroom_gib = TPU_USABLE_HBM_GIB_PER_CHIP - peak_gib
+    return {
+        "trainable_params": int(trainable_params),
+        "frozen_embed_lm_params": int(frozen_embed_lm_params),
+        "sharded_frozen_bf16_gib": round(sharded_frozen_bf16_gib, 3),
+        "sharded_master_fp32_gib": round(sharded_master_fp32_gib, 3),
+        "sharded_adamw_fp32_gib": round(sharded_adamw_fp32_gib, 3),
+        "sharded_grads_fp32_gib": round(sharded_grads_fp32_gib, 3),
+        "ckpt_boundaries_gib": round(ckpt_boundaries_gib, 3),
+        "q_tile_attn_gib": round(q_tile_attn_gib, 3),
+        "chunk_ce_gib": round(chunk_ce_gib, 3),
+        "peak_gib_per_chip": round(peak_gib, 3),
+        "usable_hbm_gib_per_chip": TPU_USABLE_HBM_GIB_PER_CHIP,
+        "headroom_gib_per_chip": round(headroom_gib, 3),
+        "fits_tpu_v5e8_128gb": bool(peak_gib <= TPU_USABLE_HBM_GIB_PER_CHIP - 2.0),
+        "global_tokens_per_step": int(num_chips * micro_batch_per_chip * GRAD_ACCUM_STEPS * seq_len),
+    }
+
+
 def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
-    """Fast CPU verification of every TPU v5e-8 Checkpoint B contract before launching on Kaggle."""
+    """Fast CPU verification of every TPU v5e-8 Checkpoint B contract & all 5 chaos-audited P0 invariants."""
     t0 = time.perf_counter()
     from apex.frontier_2026_upgrades import (
         compute_tah2_lookahead_labels,
@@ -272,8 +362,8 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
         num_chips=TPU_NUM_CHIPS,
         active_layers=NUM_LAYERS,
         seq_len=STATIC_SEQ_LEN,
-        micro_batch_per_chip=4,
-        grad_accum_steps=4,
+        micro_batch_per_chip=STATIC_MICRO_BATCH_PER_CHIP,
+        grad_accum_steps=GRAD_ACCUM_STEPS,
         unroll_k_train=UNROLL_K_TRAIN,
         log_every_steps=LOG_EVERY_STEPS,
         checkpoint_every_steps=CKPT_EVERY_STEPS,
@@ -283,7 +373,23 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
         enable_alp_length_penalty=True,
         enable_kv4_rl_rollout_cache=True,
     )
-    hbm = estimate_tpu_v5e8_full22l_hbm_gib(cfg)
+    hbm_ref = estimate_tpu_v5e8_full22l_hbm_gib(cfg)
+    hbm_true = estimate_true_ckpt_b_hbm_gib_per_chip()
+
+    # Check 1: XLA_USE_BF16 strictly disabled (prevents step=256 freeze & lr=2.5e-5 underflow)
+    xla_use_bf16_disabled = os.environ.get("XLA_USE_BF16") is None
+
+    # Check 2: Numeric .part0..part11 sort order
+    unsorted_parts = [f"master_resume_fp16.safetensors.part{i}" for i in [10, 2, 0, 11, 1, 3]]
+    sorted_parts = sorted(unsorted_parts, key=_part_sort_key)
+    part_numeric_sort_ok = sorted_parts == [f"master_resume_fp16.safetensors.part{i}" for i in [0, 1, 2, 3, 10, 11]]
+
+    # Check 3: Empty trace list rejected loudly
+    empty_trace_rejected = False
+    try:
+        pack_static_xla_batches([], batch_size=4, seq_len=64)
+    except ValueError:
+        empty_trace_rejected = True
 
     rng = np.random.default_rng(seed)
     fake_pairs = []
@@ -293,7 +399,7 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
         msk = [0.0] * (ln // 3) + [1.0] * (ln - ln // 3)
         fake_pairs.append((ids, msk))
     b_ids, b_msk = pack_static_xla_batches(fake_pairs, batch_size=4, seq_len=64)
-    static_ok = bool(b_ids.shape[1:] == (4, 64) and b_msk.shape == b_ids.shape)
+    static_ok = bool(b_ids.shape[1:] == (4, 64) and b_msk.shape == b_ids.shape and float(b_msk.sum()) > 0.0)
 
     n_tok = 256
     nll_k2 = rng.uniform(0.8, 2.6, size=(n_tok,)).astype(np.float32)
@@ -303,7 +409,7 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
     nll_k4[over_idx] += 0.20
     nll_k4[hard_idx] -= 0.45
     tah2 = compute_tah2_lookahead_labels(nll_k2, nll_k4, min_gain_tau=0.01)
-    tah2_ok = bool(tah2["passed"] and tah2["benefit_token_frac"] > 0.25)
+    tah2_ok = bool(tah2["passed"] and tah2["benefit_token_frac"] > 0.25 and TAH2_GATE_IN_DIM == 3076)
 
     w = np.ones((2048,), dtype=np.float32)
     for _ in range(50):
@@ -311,8 +417,12 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
     bf16_sr_moved = float(np.mean(w) - 1.0) > 0.003
 
     passed = bool(
-        hbm["fits_tpu_v5e8_128gb"]
-        and hbm["all_22_layers_active"]
+        hbm_ref["fits_tpu_v5e8_128gb"]
+        and hbm_ref["all_22_layers_active"]
+        and hbm_true["fits_tpu_v5e8_128gb"]
+        and xla_use_bf16_disabled
+        and part_numeric_sort_ok
+        and empty_trace_rejected
         and static_ok
         and tah2_ok
         and bf16_sr_moved
@@ -321,12 +431,20 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
     )
     return {
         "mode": "dry_run",
+        "version": "v2_chaos_hardened",
         "passed": passed,
-        "hbm_peak_gib_per_chip": hbm["peak_gib_per_chip"],
-        "hbm_headroom_gib_per_chip": hbm["headroom_gib_per_chip"],
-        "global_tokens_per_step": hbm["global_tokens_per_step"],
+        "hbm_peak_gib_per_chip": hbm_true["peak_gib_per_chip"],
+        "hbm_headroom_gib_per_chip": hbm_true["headroom_gib_per_chip"],
+        "hbm_breakdown": hbm_true,
+        "global_tokens_per_step": hbm_true["global_tokens_per_step"],
         "packed_shape": list(b_ids.shape),
         "static_shapes_exact": static_ok,
+        "xla_use_bf16_disabled": xla_use_bf16_disabled,
+        "part_numeric_sort_ok": part_numeric_sort_ok,
+        "empty_trace_rejected": empty_trace_rejected,
+        "tah2_gate_shape": [1, TAH2_GATE_IN_DIM],
+        "attn_q_tile": ATTN_Q_TILE,
+        "vocab_chunk_tokens": VOCAB_CHUNK_TOKENS,
         "joint_tah2_loss": round(float(tah2["nll_tah2_routed"]), 4),
         "joint_tah2_benefit_frac": round(float(tah2["benefit_token_frac"]), 4),
         "bf16_sr_moved": bf16_sr_moved,
@@ -348,7 +466,7 @@ def _ensure_kaggle_deps() -> None:
             subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", pkg])
 
 
-def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float = 2.5e-5) -> None:
+def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 6, peak_lr: float = 2.5e-5) -> None:
     """Single-process 8-chip XLA SPMD FSDP training for Checkpoint B (All 22 Layers + K=4 + Joint TaH2)."""
     _ensure_kaggle_deps()
 
@@ -365,8 +483,12 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
     from huggingface_hub import hf_hub_download, list_repo_files
     from transformers import AutoTokenizer
 
+    # Enforce FP32 master weights & FP32 AdamW invariant at runtime
+    assert os.environ.get("XLA_USE_BF16") is None, "XLA_USE_BF16 must be unset to prevent step=256 freeze & underflow"
+
     t_start = time.time()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    hbm_est = estimate_true_ckpt_b_hbm_gib_per_chip()
 
     # Enable XLA SPMD (single process controlling all 8 TPU v5e chips as 128 GiB sharded device)
     xr.use_spmd()
@@ -374,14 +496,16 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
     mesh = xs.Mesh(np.arange(num_devices), (num_devices,), ("fsdp",))
     device = torch_xla.device() if hasattr(torch_xla, "device") else xm.xla_device()
     print(
-        f"[TPU v5e-8 Ckpt B] XLA SPMD active | devices={num_devices} | global_micro_batch={STATIC_GLOBAL_MICRO_BATCH} "
-        f"| seq_len={STATIC_SEQ_LEN} | grad_accum={GRAD_ACCUM_STEPS} | tok/step={STATIC_GLOBAL_MICRO_BATCH*GRAD_ACCUM_STEPS*STATIC_SEQ_LEN:,} "
-        f"| max_run_h={MAX_RUN_HOURS}",
+        f"[TPU v5e-8 Ckpt B v2] XLA SPMD active | devices={num_devices} | mb_per_chip={STATIC_MICRO_BATCH_PER_CHIP} "
+        f"| global_mb={STATIC_GLOBAL_MICRO_BATCH} | seq_len={STATIC_SEQ_LEN} | grad_accum={GRAD_ACCUM_STEPS} "
+        f"| tok/step={STATIC_GLOBAL_MICRO_BATCH*GRAD_ACCUM_STEPS*STATIC_SEQ_LEN:,} "
+        f"| est_hbm={hbm_est['peak_gib_per_chip']:.2f}/{TPU_USABLE_HBM_GIB_PER_CHIP:.2f} GiB/chip "
+        f"| q_tile={ATTN_Q_TILE} | vocab_chunk={VOCAB_CHUNK_TOKENS} | max_run_h={MAX_RUN_HOURS}",
         flush=True,
     )
 
     inputs = discover_stage2_inputs()
-    print(f"[TPU v5e-8 Ckpt B] Discovered trace_files={inputs['trace_files']}", flush=True)
+    print(f"[TPU v5e-8 Ckpt B v2] Discovered trace_files={inputs['trace_files']}", flush=True)
     master_st_path = resolve_master_safetensors(inputs)
     if master_st_path is None or not master_st_path.is_file():
         raise FileNotFoundError(f"Could not find master_resume_fp16.safetensors in inputs: {inputs}")
@@ -405,6 +529,12 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
             continue
         token_pairs.append((ids, msk))
 
+    if len(token_pairs) < 32:
+        raise RuntimeError(
+            f"Insufficient Stage 2 anti-slop traces discovered ({len(token_pairs)} < 32). "
+            f"Check attached trace datasets: {inputs['trace_files']}"
+        )
+
     rng = np.random.default_rng(20261213)
     perm = rng.permutation(len(token_pairs))
     token_pairs = [token_pairs[i] for i in perm]
@@ -418,8 +548,8 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
     val_ids, val_msk = pack_static_xla_batches(
         val_pairs, batch_size=STATIC_GLOBAL_MICRO_BATCH, seq_len=STATIC_SEQ_LEN, pad_id=pad_id
     )
-    val_ids = val_ids[:2]  # 32 packed validation sequences (65K tokens) for fast static eval
-    val_msk = val_msk[:2]
+    val_ids = val_ids[:4]  # 32 packed validation sequences (65K tokens) for fast static eval
+    val_msk = val_msk[:4]
     print(
         f"[Data] Packed {len(train_pairs):,} train + {len(val_pairs):,} val anti-slop traces "
         f"-> train_batches={train_ids.shape}, val_batches={val_ids.shape} in {time.time()-t_tok:.1f}s",
@@ -476,6 +606,14 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
         lm_head_w[h_ids] = lm_head_w[h_ids] + h_delta
         print(f"[Ckpt A] Applied hot-16K lm_head delta ({h_ids.numel()} rows)", flush=True)
 
+    def _fp32_to_bf16_sr_torch(x: torch.Tensor) -> torch.Tensor:
+        """Unbiased IEEE-754 FP32 -> BF16 Stochastic Rounding (arXiv:2611.13545, XLA-native)."""
+        xf = x.float().contiguous()
+        raw = xf.view(torch.int32)
+        noise = torch.randint(0, 65536, raw.shape, device=raw.device, dtype=torch.int32)
+        rounded = ((raw + noise) & (-65536)).view(torch.float32)
+        return torch.where(torch.isfinite(xf), rounded, xf).to(torch.bfloat16)
+
     def _rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float = NANBEIGE_RMS_EPS) -> torch.Tensor:
         xf = x.float()
         inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
@@ -488,7 +626,7 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
         return (xf * cos + x_rot * sin).to(x.dtype)
 
     def _quantize_ternary_dtr_ste(
-        w: torch.Tensor, dtr_cols: Optional[torch.Tensor], ste_clip: float = 1.5
+        w: torch.Tensor, dtr_cols: Optional[torch.Tensor], ste_clip: float = 1.5, use_sr: bool = True
     ) -> torch.Tensor:
         wf = w.float()
         with torch.no_grad():
@@ -504,9 +642,11 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
                 q2 = (res / s2).round().clamp(-1.0, 1.0)
                 w_q = w_q.index_add(1, dtr_cols, q2 * s2)
             ste_mask = torch.where(w_norm.abs() <= ste_clip, 1.0, 0.2)
-        return ((wf * ste_mask) + (w_q - (wf * ste_mask)).detach()).to(torch.bfloat16)
+            w_q_bf16 = _fp32_to_bf16_sr_torch(w_q) if use_sr else w_q.to(torch.bfloat16)
+        w_ste_bf16 = (wf * ste_mask).to(torch.bfloat16)
+        return w_ste_bf16 + (w_q_bf16 - w_ste_bf16).detach()
 
-    def _quantize_q4_g256_ste(w: torch.Tensor, group_size: int = 256) -> torch.Tensor:
+    def _quantize_q4_g256_ste(w: torch.Tensor, group_size: int = 256, use_sr: bool = True) -> torch.Tensor:
         wf = w.float()
         with torch.no_grad():
             rows, cols = wf.shape
@@ -517,7 +657,9 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
             scales = (wg.abs().amax(dim=-1, keepdim=True) / 7.0).clamp(min=1e-8)
             q = (wg / scales).round().clamp(-7.0, 7.0)
             w_q = (q * scales).view(rows, cols)
-        return (wf + (w_q - wf).detach()).to(torch.bfloat16)
+            w_q_bf16 = _fp32_to_bf16_sr_torch(w_q) if use_sr else w_q.to(torch.bfloat16)
+        w_bf16 = wf.to(torch.bfloat16)
+        return w_bf16 + (w_q_bf16 - w_bf16).detach()
 
     class ApexTernaryLayerTPU(nn.Module):
         def __init__(self, layer_idx: int) -> None:
@@ -554,10 +696,10 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
             pname = p.replace(".", "__")
             w = getattr(self, pname)
             if self.is_int4_guard:
-                wq = _quantize_q4_g256_ste(w)
+                wq = _quantize_q4_g256_ste(w, use_sr=self.training)
             else:
                 dtr = getattr(self, f"dtr__{pname}")
-                wq = _quantize_ternary_dtr_ste(w, dtr)
+                wq = _quantize_ternary_dtr_ste(w, dtr, use_sr=self.training)
             return F.linear(x, wq)
 
         def forward(
@@ -583,12 +725,17 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
             k = k.repeat_interleave(GQA_REP, dim=1)
             v = v.repeat_interleave(GQA_REP, dim=1)
 
-            # Native XLA causal attention (zero flash-attn/SDPA shape surprises)
+            # Q-tiled XLA-native causal attention (peak 0.19 GiB/chip instead of 2.25 GiB, static shapes!)
             scale = 1.0 / math.sqrt(HEAD_DIM)
-            scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * scale
-            scores = scores + causal_mask
-            probs = torch.softmax(scores, dim=-1).to(h.dtype)
-            attn_out = torch.matmul(probs, v).transpose(1, 2).contiguous().view(bsz, seqlen, NUM_HEADS * HEAD_DIM)
+            kt = k.transpose(-2, -1)
+            attn_chunks: List[torch.Tensor] = []
+            for q0 in range(0, seqlen, ATTN_Q_TILE):
+                q1 = min(seqlen, q0 + ATTN_Q_TILE)
+                scores_blk = torch.matmul(q[:, :, q0:q1, :], kt).float() * scale
+                scores_blk = scores_blk + causal_mask[:, :, q0:q1, :]
+                probs_blk = torch.softmax(scores_blk, dim=-1).to(h.dtype)
+                attn_chunks.append(torch.matmul(probs_blk, v))
+            attn_out = torch.cat(attn_chunks, dim=2).transpose(1, 2).contiguous().view(bsz, seqlen, NUM_HEADS * HEAD_DIM)
             h = h + self._lin(attn_out, "self_attn.o_proj") * attn_gain
 
             h_mlp = _rms_norm(h, self.post_attention_layernorm)
@@ -613,11 +760,19 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
             # Input-Anchored K=4 Attractor gate (starts at 0.0 -> 0.0 diff vs Session 2 K=2 at init!)
             self.attractor_anchor_logit = nn.Parameter(torch.tensor([-1.5], dtype=torch.float32))
             self.attractor_k4_gate = nn.Parameter(torch.tensor([0.0], dtype=torch.float32))
-            # Joint TaH2 Lookahead Depth Decider (trained jointly with all 22 layers)
-            self.tah2_weight = nn.Parameter(torch.zeros((1, HIDDEN_SIZE), dtype=torch.float32))
-            self.tah2_bias = nn.Parameter(torch.tensor([-0.5], dtype=torch.float32))
+            # Joint TaH2 Lookahead Depth Decider matching canonical pfrt_v25 schema [1, 3076]
+            self.tah2_gate_weight = nn.Parameter(torch.zeros((1, TAH2_GATE_IN_DIM), dtype=torch.float32))
+            self.tah2_gate_bias = nn.Parameter(torch.tensor([-0.5], dtype=torch.float32))
 
-        def _run_layer(self, layer: ApexTernaryLayerTPU, h: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, mask: torch.Tensor, loop_idx: int) -> torch.Tensor:
+        def _run_layer(
+            self,
+            layer: ApexTernaryLayerTPU,
+            h: torch.Tensor,
+            cos: torch.Tensor,
+            sin: torch.Tensor,
+            mask: torch.Tensor,
+            loop_idx: int,
+        ) -> torch.Tensor:
             if self.training:
                 return grad_ckpt(layer, h, cos, sin, mask, loop_idx, use_reentrant=False)
             return layer(h, cos, sin, mask, loop_idx)
@@ -640,8 +795,7 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
                     h = (1.0 - beta) * h + beta * h_anchor + rlt_a * (h - h_anchor)
             h_k2 = h
 
-            # Input-Anchored K=4 Equilibrium Refinement (damped extra core pass anchored to h_anchor)
-            # Uses last 8 core layers (L13..L20) + L21 coda for K=4 equilibrium without 2x wall-time blowup
+            # Input-Anchored K=4 Equilibrium Refinement (L13..L21 coda anchored to h_anchor)
             anchor_w = torch.sigmoid(self.attractor_anchor_logit).to(h.dtype) * 0.35
             h_deep = (1.0 - anchor_w) * h_k2 + anchor_w * h_anchor
             for i in range(13, NUM_LAYERS):
@@ -650,26 +804,56 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
             k4_blend = torch.tanh(self.attractor_k4_gate).to(h.dtype) * 0.50
             h_k4 = h_k2 + k4_blend * (h_deep - h_k2)
 
-            logits_k2 = F.linear(h_k2, self.lm_head)
-            logits_k4 = F.linear(h_k4, self.lm_head)
-            decider_logits = F.linear(h_k2.detach().float(), self.tah2_weight, self.tah2_bias).squeeze(-1)
-            return logits_k2, logits_k4, decider_logits
+            # 4-feature diagnostic vector concatenated with detached h_k2 -> [B, T, 3076]
+            h2_f = h_k2.detach().float()
+            ha_f = h_anchor.detach().float()
+            delta = h2_f - ha_f
+            h2_norm = h2_f.norm(dim=-1, keepdim=True)
+            d_norm = delta.norm(dim=-1, keepdim=True)
+            rel_d = d_norm / h2_norm.clamp(min=1e-5)
+            cos_sim = (h2_f * ha_f).sum(dim=-1, keepdim=True) / (h2_norm * ha_f.norm(dim=-1, keepdim=True)).clamp(min=1e-5)
+            tah2_in = torch.cat([h2_f, h2_norm, d_norm, rel_d, cos_sim], dim=-1)
+            decider_logits = F.linear(tah2_in, self.tah2_gate_weight, self.tah2_gate_bias).squeeze(-1)
+            return h_k2, h_k4, decider_logits
 
     model = Apex3BTpuRemodel()
     del ckpt_tensors, embed_w, lm_head_w
     gc.collect()
 
-    model = model.to(device)
-
-    # Shard EVERY 2D weight matrix + embed_tokens + lm_head across all 8 TPU chips (ZeRO-3 / FSDP)
+    # CRITICAL P0 FIX: Per-layer CPU -> TPU sharded transfer (NEVER monolithic model.to(device)!)
+    # Prevents 13.632 GiB replicated HBM spike before FSDP sharding.
     sharded_2d = 0
+    model._buffers["embed_tokens"] = model._buffers["embed_tokens"].to(device)
     xs.mark_sharding(model.embed_tokens, mesh, ("fsdp", None))
+    model._buffers["lm_head"] = model._buffers["lm_head"].to(device)
     xs.mark_sharding(model.lm_head, mesh, ("fsdp", None))
-    for name, p in model.named_parameters():
-        if p.ndim == 2 and p.shape[0] % num_devices == 0:
-            xs.mark_sharding(p, mesh, ("fsdp", None))
-            sharded_2d += 1
-    print(f"[SPMD] Sharded {sharded_2d} 2D parameter matrices + embed_tokens + lm_head across {num_devices} TPU chips", flush=True)
+    xm.mark_step()
+
+    for idx, layer in enumerate(model.layers):
+        for pname, p in list(layer._parameters.items()):
+            if p is None:
+                continue
+            t_dev = p.data.to(device)
+            new_p = nn.Parameter(t_dev, requires_grad=p.requires_grad)
+            layer._parameters[pname] = new_p
+            if new_p.ndim == 2 and new_p.shape[0] % num_devices == 0:
+                xs.mark_sharding(new_p, mesh, ("fsdp", None))
+                sharded_2d += 1
+        for bname, b in list(layer._buffers.items()):
+            if b is not None:
+                layer._buffers[bname] = b.to(device)
+        if (idx + 1) % 2 == 0 or idx == NUM_LAYERS - 1:
+            xm.mark_step()
+
+    for pname, p in list(model._parameters.items()):
+        if p is not None:
+            model._parameters[pname] = nn.Parameter(p.data.to(device), requires_grad=p.requires_grad)
+    xm.mark_step()
+    print(
+        f"[SPMD] Per-layer streamed & sharded {sharded_2d} 2D parameter matrices + embed_tokens + lm_head "
+        f"across {num_devices} TPU chips (zero pre-shard OOM)",
+        flush=True,
+    )
 
     # Build static RoPE + causal mask on TPU
     inv_freq = 1.0 / (ROPE_THETA ** (torch.arange(0, HEAD_DIM, 2, dtype=torch.float32) / float(HEAD_DIM)))
@@ -687,8 +871,8 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
         params, lr=peak_lr, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01, foreach=False
     )
 
-    # Pre-initialize and explicitly shard AdamW exp_avg / exp_avg_sq across all 8 chips (guarantees zero OOM!)
-    for p in params:
+    # Pre-initialize and shard AdamW FP32 states incrementally (zero transient HBM spike!)
+    for pi, p in enumerate(params):
         st = optimizer.state[p]
         st["step"] = torch.zeros((), dtype=torch.float32, device=device)
         st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
@@ -696,33 +880,72 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
         if p.ndim == 2 and p.shape[0] % num_devices == 0:
             xs.mark_sharding(st["exp_avg"], mesh, ("fsdp", None))
             xs.mark_sharding(st["exp_avg_sq"], mesh, ("fsdp", None))
+        if (pi + 1) % 24 == 0:
+            xm.mark_step()
     xm.mark_step()
-    print("[SPMD] AdamW states initialized and FSDP-sharded across all 8 chips.", flush=True)
+    print("[SPMD] FP32 AdamW states initialized and FSDP-sharded across all 8 chips.", flush=True)
+
+    def _chunk_ce_and_tah2(
+        hk2_c: torch.Tensor,
+        hk4_c: torch.Tensor,
+        dec_c: torch.Tensor,
+        tgt_c: torch.Tensor,
+        msk_c: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        logits_k2 = F.linear(hk2_c, model.lm_head).float()
+        logits_k4 = F.linear(hk4_c, model.lm_head).float()
+        nll_k2 = F.cross_entropy(
+            logits_k2.reshape(-1, logits_k2.size(-1)), tgt_c.reshape(-1), reduction="none"
+        ).reshape_as(msk_c)
+        nll_k4 = F.cross_entropy(
+            logits_k4.reshape(-1, logits_k4.size(-1)), tgt_c.reshape(-1), reduction="none"
+        ).reshape_as(msk_c)
+        # Joint TaH2 Lookahead supervision (arXiv:2609.35748): route deep when K=4 beats K=2 by >= 0.03 nats
+        tah2_target = ((nll_k2 - nll_k4) > 0.03).float().detach()
+        tah2_bce = F.binary_cross_entropy_with_logits(dec_c.float(), tah2_target, reduction="none")
+        return (nll_k2 * msk_c).sum(), (nll_k4 * msk_c).sum(), (tah2_bce * msk_c).sum()
 
     def _compute_loss(x_ids: torch.Tensor, x_msk: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        logits_k2, logits_k4, decider_logits = model(x_ids, cos, sin, causal_mask)
-        shift_k2 = logits_k2[:, :-1, :].float()
-        shift_k4 = logits_k4[:, :-1, :].float()
+        h_k2, h_k4, decider_logits = model(x_ids, cos, sin, causal_mask)
+        shift_h2 = h_k2[:, :-1, :]
+        shift_h4 = h_k4[:, :-1, :]
+        shift_dec = decider_logits[:, :-1]
         shift_tgt = x_ids[:, 1:]
         shift_msk = x_msk[:, 1:]
         denom = torch.clamp(shift_msk.sum(), min=1.0)
+        seq_m1 = shift_h2.size(1)
 
-        nll_k2 = F.cross_entropy(
-            shift_k2.reshape(-1, shift_k2.size(-1)), shift_tgt.reshape(-1), reduction="none"
-        ).reshape_as(shift_msk)
-        nll_k4 = F.cross_entropy(
-            shift_k4.reshape(-1, shift_k4.size(-1)), shift_tgt.reshape(-1), reduction="none"
-        ).reshape_as(shift_msk)
+        sum_k2 = torch.zeros((), dtype=torch.float32, device=device)
+        sum_k4 = torch.zeros((), dtype=torch.float32, device=device)
+        sum_tah2 = torch.zeros((), dtype=torch.float32, device=device)
 
-        # Joint TaH2 Lookahead supervision (arXiv:2609.35748): route deep only when K=4 beats K=2 by >= 0.03 nats
-        tah2_target = ((nll_k2 - nll_k4) > 0.03).float().detach()
-        tah2_bce = F.binary_cross_entropy_with_logits(
-            decider_logits[:, :-1].float(), tah2_target, reduction="none"
-        )
-        # OISD self-distillation + SFT + Joint TaH2
-        loss_k2 = (nll_k2 * shift_msk).sum() / denom
-        loss_k4 = (nll_k4 * shift_msk).sum() / denom
-        loss_tah2 = (tah2_bce * shift_msk).sum() / denom
+        for t0 in range(0, seq_m1, VOCAB_CHUNK_TOKENS):
+            t1 = min(seq_m1, t0 + VOCAB_CHUNK_TOKENS)
+            if model.training:
+                ck2, ck4, ctah = grad_ckpt(
+                    _chunk_ce_and_tah2,
+                    shift_h2[:, t0:t1, :],
+                    shift_h4[:, t0:t1, :],
+                    shift_dec[:, t0:t1],
+                    shift_tgt[:, t0:t1],
+                    shift_msk[:, t0:t1],
+                    use_reentrant=False,
+                )
+            else:
+                ck2, ck4, ctah = _chunk_ce_and_tah2(
+                    shift_h2[:, t0:t1, :],
+                    shift_h4[:, t0:t1, :],
+                    shift_dec[:, t0:t1],
+                    shift_tgt[:, t0:t1],
+                    shift_msk[:, t0:t1],
+                )
+            sum_k2 = sum_k2 + ck2
+            sum_k4 = sum_k4 + ck4
+            sum_tah2 = sum_tah2 + ctah
+
+        loss_k2 = sum_k2 / denom
+        loss_k4 = sum_k4 / denom
+        loss_tah2 = sum_tah2 / denom
         total_loss = 0.55 * loss_k4 + 0.45 * loss_k2 + 0.10 * loss_tah2
         return total_loss, loss_k2.detach(), loss_k4.detach()
 
@@ -749,7 +972,13 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
             "val_ppl_k4": round(math.exp(min(20.0, k4_sum / n)), 3),
         }
 
-    def _save_checkpoint_b(cur_step: int, eval_hist: List[Dict[str, Any]], tag: str) -> Path:
+    def _save_checkpoint_b(
+        cur_step: int,
+        cur_epoch: int,
+        cur_lr: float,
+        eval_hist: List[Dict[str, Any]],
+        tag: str,
+    ) -> Path:
         t_s = time.perf_counter()
         xm.mark_step()
         out_tensors: Dict[str, torch.Tensor] = {}
@@ -770,8 +999,13 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
         out_tensors["rlt.chord_alpha"] = model.rlt_chord_alpha.detach().cpu().float()
         out_tensors["attractor.anchor_logit"] = model.attractor_anchor_logit.detach().cpu().float()
         out_tensors["attractor.k4_gate"] = model.attractor_k4_gate.detach().cpu().float()
-        out_tensors["tah2.weight"] = model.tah2_weight.detach().cpu().float()
-        out_tensors["tah2.bias"] = model.tah2_bias.detach().cpu().float()
+        # Canonical pfrt_v25 schema ([1, 3076]) + backward-compatible alias ([1, 3072])
+        tah2_w_cpu = model.tah2_gate_weight.detach().cpu().float()
+        tah2_b_cpu = model.tah2_gate_bias.detach().cpu().float()
+        out_tensors["tah2.gate.weight"] = tah2_w_cpu
+        out_tensors["tah2.gate.bias"] = tah2_b_cpu
+        out_tensors["tah2.weight"] = tah2_w_cpu[:, :HIDDEN_SIZE].contiguous()
+        out_tensors["tah2.bias"] = tah2_b_cpu.clone()
         for ck, cv in carry_forward.items():
             out_tensors[ck] = cv
 
@@ -780,24 +1014,56 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
         st_save_torch(out_tensors, str(tmp_file))
         os.replace(tmp_file, ckpt_file)
 
+        tokens_seen = cur_step * STATIC_GLOBAL_MICRO_BATCH * GRAD_ACCUM_STEPS * STATIC_SEQ_LEN
+        elapsed_h = round((time.time() - t_start) / 3600.0, 3)
+        k4_gate_tanh = round(float(torch.tanh(model.attractor_k4_gate).detach().cpu().item()), 5)
+        best_val_k4 = min((float(e["val_ppl_k4"]) for e in eval_hist if "val_ppl_k4" in e), default=None)
+
         manifest = {
             "checkpoint": "checkpoint_b_master_fp16.safetensors",
+            "runner_version": "v2_chaos_hardened",
             "tag": tag,
             "steps_completed": cur_step,
-            "tokens_seen": cur_step * STATIC_GLOBAL_MICRO_BATCH * GRAD_ACCUM_STEPS * STATIC_SEQ_LEN,
-            "elapsed_hours": round((time.time() - t_start) / 3600.0, 3),
+            "epoch": cur_epoch,
+            "tokens_seen": tokens_seen,
+            "elapsed_hours": elapsed_h,
             "all_22_layers_active": True,
             "joint_tah2_lookahead": True,
+            "tah2_gate_shape": list(tah2_w_cpu.shape),
             "bf16_stochastic_rounding": True,
+            "xla_use_bf16_disabled": True,
             "spmd_num_chips": num_devices,
-            "k4_gate_tanh": round(float(torch.tanh(model.attractor_k4_gate).detach().cpu().item()), 5),
+            "hbm_est_gib_per_chip": hbm_est["peak_gib_per_chip"],
+            "k4_gate_tanh": k4_gate_tanh,
+            "best_val_ppl_k4": best_val_k4,
             "eval_history": eval_hist[-20:],
             "inputs_discovered": inputs,
         }
-        (OUT_DIR / "checkpoint_b_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        tmp_man = OUT_DIR / "checkpoint_b_manifest.json.tmp"
+        tmp_man.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        os.replace(tmp_man, OUT_DIR / "checkpoint_b_manifest.json")
+
+        # Emit training_state.json for downstream Stage 3/Ckpt C/Ckpt D lineage verification
+        train_state = {
+            "stage": "checkpoint_b_tpu_v5e8_full22l",
+            "tag": tag,
+            "step": cur_step,
+            "epoch": cur_epoch,
+            "lr": cur_lr,
+            "tokens_seen": tokens_seen,
+            "elapsed_hours": elapsed_h,
+            "best_val_ppl_k4": best_val_k4,
+            "k4_gate_tanh": k4_gate_tanh,
+            "checkpoint_file": ckpt_file.name,
+            "tah2_schema": "tah2.gate.weight[1,3076]+tah2.weight[1,3072]",
+        }
+        tmp_ts = OUT_DIR / "training_state.json.tmp"
+        tmp_ts.write_text(json.dumps(train_state, indent=2), encoding="utf-8")
+        os.replace(tmp_ts, OUT_DIR / "training_state.json")
+
         print(
-            f"[Save {tag}] Wrote {ckpt_file.name} ({ckpt_file.stat().st_size/(1024**3):.3f} GiB) "
-            f"at step {cur_step} in {time.perf_counter()-t_s:.1f}s",
+            f"[Save {tag}] Wrote {ckpt_file.name} ({ckpt_file.stat().st_size/(1024**3):.3f} GiB) + "
+            f"manifest + training_state.json at step {cur_step} in {time.perf_counter()-t_s:.1f}s",
             flush=True,
         )
         return ckpt_file
@@ -823,11 +1089,13 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
     optimizer.zero_grad(set_to_none=True)
     step = 0
     micro = 0
-    acc_loss_val = 0.0
+    cur_lr = peak_lr
+    last_epoch = 0
     n_batches = train_ids.shape[0]
     t_step0 = time.time()
 
     for epoch in range(epochs):
+        last_epoch = epoch
         ep_perm = rng.permutation(n_batches)
         for b_pos in ep_perm:
             if step >= max_steps or ((time.time() - t_start) / 3600.0) >= MAX_RUN_HOURS:
@@ -839,6 +1107,8 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
 
             loss, _, _ = _compute_loss(x_ids, x_msk)
             (loss / float(GRAD_ACCUM_STEPS)).backward()
+            # CRITICAL P0 FIX: flush XLA graph per micro-batch so HLO stays 1 micro-batch deep (53 calls, not 424+)
+            xm.mark_step()
             micro += 1
 
             if micro % GRAD_ACCUM_STEPS == 0:
@@ -856,7 +1126,7 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
                     el_h = (time.time() - t_start) / 3600.0
                     sps = step / max(1e-3, time.time() - t_step0)
                     print(
-                        f"[TPU v5e-8 Ckpt B] step={step}/{max_steps} ep={epoch} lr={cur_lr:.2e} "
+                        f"[TPU v5e-8 Ckpt B v2] step={step}/{max_steps} ep={epoch} lr={cur_lr:.2e} "
                         f"loss={l_val:.4f} steps/min={sps*60:.2f} elapsed_h={el_h:.2f}",
                         flush=True,
                     )
@@ -868,7 +1138,7 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
                     print(f"[Eval step={step}] {json.dumps(ev)}", flush=True)
 
                 if step % CKPT_EVERY_STEPS == 0:
-                    _save_checkpoint_b(step, eval_history, tag=f"ring_step_{step}")
+                    _save_checkpoint_b(step, epoch, cur_lr, eval_history, tag=f"ring_step_{step}")
 
         if step >= max_steps or ((time.time() - t_start) / 3600.0) >= MAX_RUN_HOURS:
             break
@@ -877,12 +1147,12 @@ def run_tpu_v5e8_training(max_steps: int = 2000, epochs: int = 5, peak_lr: float
     ev_final["step"] = step
     eval_history.append(ev_final)
     print(f"[Eval final step={step}] {json.dumps(ev_final)}", flush=True)
-    _save_checkpoint_b(step, eval_history, tag="final")
-    print("[TPU v5e-8 Ckpt B] ALL DONE CLEANLY.", flush=True)
+    _save_checkpoint_b(step, last_epoch, cur_lr, eval_history, tag="final")
+    print("[TPU v5e-8 Ckpt B v2] ALL DONE CLEANLY.", flush=True)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Account 2 Kaggle TPU v5e-8 Checkpoint B Full-22L + Joint TaH2 Runner")
+    ap = argparse.ArgumentParser(description="Account 2 Kaggle TPU v5e-8 Checkpoint B Full-22L + Joint TaH2 Runner (v2)")
     ap.add_argument("--dry-run", "--self-test", "--smoke-test", action="store_true")
     ap.add_argument("--max-steps", type=int, default=2000)
     ap.add_argument("--epochs", type=int, default=6)

@@ -1,45 +1,50 @@
 #!/usr/bin/env python3
-"""Zero-GPU-Quota Kaggle CPU Multi-Million Real-Fact `.tfat-v2` Atlas Compiler (5M-6.5M Facts).
+"""Zero-GPU-Quota Kaggle CPU Multi-Million Real-Fact `.tfat-v2` + `FLX2` Atlas Compiler (5M-6.5M Facts).
 
 Maintainer: l4rp7
 License: Apache-2.0
 
 Runs on a free Kaggle CPU notebook (32 GB RAM, 0s GPU/TPU quota used!) by cloning
-`l4rp7/pfrt_apex_3b` and streaming all 41 Parquet shards of English Wikipedia
-(`wikimedia/wikipedia` `20231101.en`) one shard at a time into `/kaggle/temp/`
-(bounded disk < 500 MB) through our verified `StreamingBulkFactAtlasCompiler`.
+`l4rp7/pfrt_apex_3b` (or using a local checkout) and streaming all 41 Parquet shards of
+English Wikipedia (`wikimedia/wikipedia` `20231101.en`) one shard at a time into
+`/kaggle/temp/` (bounded disk < 500 MB) through `StreamingBulkFactAtlasCompiler`.
 
-Output in `/kaggle/working/tfat_v2_enwiki_5m/` (~0.8-1.1 GB total, well under Kaggle's
-20 GB output limit):
-  - Multi-shard `.tfat-v2` binaries (`250,000` slots/shard) readable bit-for-bit by
-    both Python and the Pure-Rust AVX2 `pfrt_apex_engine`.
-  - Gzipped JSONL payloads (`facts_payload_XXXX.jsonl.gz`).
-  - `atlas_manifest.json` with exact Binomial(256, 0.5) scale-calibrated `max_hamming`
-    (`~75` at `5M+` slots for OOD false-positive rate `< 1e-4`).
+Hybrid v2.6 upgrades:
+  - `256` coarse buckets/shard (976 slots/bucket at 250K slots/shard -> 4x faster routed scan).
+  - Zero-copy `FLX2` binary lexical sidecars (`facts_lex_XXXX.bin`) emitted per shard.
+  - `CompactU64Dedup` open-addressed `uint64` deduplicator (~80-134 MB RAM at 5.7M-10M slots).
+  - Dual-compatible `manifest.json` (`"format": "tfat-v2"` + `"total_shards"` alongside
+    `"schema"` + `"n_shards"`), LSB-first 2-bit ternary packing, and `scale_bits = 1.0f32`.
+  - Live Hybrid v2.6 verification (`stage1_max_hamming=48` @ 5.7M + Stage-2 lexical/numeric guard).
 """
 
+from __future__ import annotations
+
+import argparse
 import gc
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from typing import List, Optional, Sequence
 
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
 
 UA = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 WORK_DIR = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path("./atlas_5m_out")
 TEMP_DIR = Path("/kaggle/temp") if Path("/kaggle/temp").exists() else Path("/tmp/atlas_5m_tmp")
-WORK_DIR.mkdir(parents=True, exist_ok=True)
-TEMP_DIR.mkdir(parents=True, exist_ok=True)
 
 ATLAS_DIR = WORK_DIR / "tfat_v2_enwiki_5m"
 REPO_DIR = TEMP_DIR / "pfrt_apex_3b"
 TARGET_UNIQUE_FACTS = int(os.environ.get("TARGET_UNIQUE_FACTS", "5500000"))
 MAX_RUN_HOURS = float(os.environ.get("MAX_RUN_HOURS", "6.5"))
+BUCKETS_PER_SHARD = int(os.environ.get("BUCKETS_PER_SHARD", "256"))
+MAX_SLOTS_PER_SHARD = int(os.environ.get("MAX_SLOTS_PER_SHARD", "250000"))
 START_TIME = time.time()
 
 
@@ -47,7 +52,13 @@ def elapsed_h() -> float:
     return (time.time() - START_TIME) / 3600.0
 
 
-def ensure_repo() -> None:
+def ensure_repo() -> Path:
+    local_apex = Path(__file__).resolve().parent.parent / "python" / "apex"
+    if (local_apex / "atlas_bulk_builder.py").is_file():
+        if str(local_apex) not in sys.path:
+            sys.path.insert(0, str(local_apex))
+        return local_apex
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
     if not (REPO_DIR / "python" / "apex" / "atlas_bulk_builder.py").is_file():
         if REPO_DIR.exists():
             shutil.rmtree(REPO_DIR)
@@ -56,7 +67,10 @@ def ensure_repo() -> None:
             ["git", "clone", "--depth", "1", "https://github.com/l4rp7/pfrt_apex_3b.git", str(REPO_DIR)],
             check=True,
         )
-    sys.path.insert(0, str((REPO_DIR / "python" / "apex").resolve()))
+    apex_dir = (REPO_DIR / "python" / "apex").resolve()
+    if str(apex_dir) not in sys.path:
+        sys.path.insert(0, str(apex_dir))
+    return apex_dir
 
 
 def download_file(url: str, dst: Path) -> float:
@@ -67,7 +81,86 @@ def download_file(url: str, dst: Path) -> float:
     return time.time() - t0
 
 
-def main() -> None:
+def run_self_test() -> dict:
+    """Offline dry-run verifying 256-bucket layout, FLX2 sidecar, CompactU64Dedup & Hybrid v2.6 gate."""
+    ensure_repo()
+    from atlas_bulk_builder import (
+        MultiShardFactAtlasQuerier,
+        StreamingBulkFactAtlasCompiler,
+        builtin_stem_code_seed_facts,
+    )
+    from fact_atlas_omniscience import (
+        FactRecord,
+        HybridDecision,
+        HybridGateConfigV26,
+        recommended_max_hamming_v26,
+    )
+
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="atlas_5m_selftest_") as td:
+        out_dir = Path(td) / "tfat_v2_enwiki_5m"
+        recs: List[FactRecord] = list(builtin_stem_code_seed_facts(start_id=1))
+        fid = len(recs) + 1
+        # Synthetic encyclopedia filler to exercise 256 buckets + compact u64 dedup
+        for i in range(600):
+            recs.append(
+                FactRecord(
+                    fact_id=fid,
+                    entity=f"Encyclopedia Topic {i:04d}",
+                    relation="definition",
+                    answer=f"Encyclopedia Topic {i:04d} is a verified reference entry #{i} established in {1800 + (i % 220)}.",
+                    domain="encyclopedia",
+                    aliases=(),
+                    source="selftest_enwiki_sim",
+                )
+            )
+            fid += 1
+
+        compiler = StreamingBulkFactAtlasCompiler(
+            out_dir=out_dir,
+            val_dim=128,
+            max_slots_per_shard=320,
+            buckets_per_shard=256,
+            compress_payloads=True,
+            deduplicate_keys=True,
+            emit_flx2=True,
+            compact_dedup=True,
+        )
+        manifest, stats = compiler.compile_stream(recs)
+        assert manifest["format"] == "tfat-v2" and manifest["total_shards"] == stats.n_shards
+        assert all((out_dir / s["lex_filename"]).is_file() for s in manifest["shards"])
+
+        querier = MultiShardFactAtlasQuerier(out_dir, probe_buckets_per_shard=8)
+        cfg = HybridGateConfigV26(stage1_max_hamming=48, atlas_total_slots=5_708_392, allow_parametric=False)
+        q_exact = querier.query_hybrid_v26("Avogadro constant", "value", "chemistry", exhaustive=True, gate_cfg=cfg)
+        q_wiki = querier.query_hybrid_v26("Encyclopedia Topic 0042", "definition", "encyclopedia", exhaustive=True, gate_cfg=cfg)
+        q_conflict = querier.query_hybrid_v26("speed of light in vacuum", "is 300000000 m/s", "physics", exhaustive=True, gate_cfg=cfg)
+        q_ood = querier.query_hybrid_v26("Zorblaxian Quantum Hyperwidget 99421", "definition", "encyclopedia", exhaustive=True, gate_cfg=cfg)
+        querier.close()
+
+        assert q_exact["decision"] == HybridDecision.ANSWER_GROUNDED.value
+        assert q_wiki["min_hamming"] == 0 and q_wiki["decision"] == HybridDecision.ANSWER_GROUNDED.value
+        assert q_conflict["decision"] == HybridDecision.CONFLICT_RETRACT.value
+        assert q_ood["decision"] == HybridDecision.ABSTAIN_UNCERTAIN.value
+
+        return {
+            "status": "PASS",
+            "mode": "self_test",
+            "n_shards": stats.n_shards,
+            "total_slots": stats.total_slots,
+            "buckets_per_shard": manifest["shards"][0]["n_buckets"],
+            "flx2_bytes": stats.total_lex_bytes,
+            "calibrated_5_7m_gate_v26": recommended_max_hamming_v26(5_708_392),
+            "exact_decision": q_exact["decision"],
+            "conflict_decision": q_conflict["decision"],
+            "ood_decision": q_ood["decision"],
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+
+def run_build() -> None:
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
     ensure_repo()
     import pyarrow.parquet as pq
     from atlas_bulk_builder import (
@@ -76,14 +169,19 @@ def main() -> None:
         builtin_stem_code_seed_facts,
         extract_facts_from_wiki_article,
     )
+    from fact_atlas_omniscience import (
+        HybridDecision,
+        HybridGateConfigV26,
+        recommended_max_hamming_v26,
+    )
 
     print(
-        f"=== PFR-T-Apex-3B Kaggle CPU 5M+ .tfat-v2 Fact Atlas Compiler "
-        f"(TARGET={TARGET_UNIQUE_FACTS:,}, MAX_RUN_HOURS={MAX_RUN_HOURS}) ===",
+        f"=== PFR-T-Apex-3B Kaggle CPU 5M+ .tfat-v2 + FLX2 Fact Atlas Compiler "
+        f"(TARGET={TARGET_UNIQUE_FACTS:,}, BUCKETS={BUCKETS_PER_SHARD}, MAX_RUN_HOURS={MAX_RUN_HOURS}) ===",
         flush=True,
     )
 
-    sample_entities = []
+    sample_entities: List[str] = []
     shards_processed = 0
 
     def fact_stream():
@@ -156,64 +254,77 @@ def main() -> None:
     compiler = StreamingBulkFactAtlasCompiler(
         out_dir=ATLAS_DIR,
         val_dim=128,
-        max_slots_per_shard=250_000,
-        buckets_per_shard=64,
+        max_slots_per_shard=MAX_SLOTS_PER_SHARD,
+        buckets_per_shard=BUCKETS_PER_SHARD,
         compress_payloads=True,
         deduplicate_keys=True,
+        emit_flx2=True,
+        compact_dedup=True,
     )
     manifest, stats = compiler.compile_stream(fact_stream())
     print(
         f"[Atlas5M] DONE: {stats.unique_facts:,} unique facts / {stats.total_slots:,} slots "
-        f"across {stats.n_shards} shards ({stats.total_bytes / 1e6:.2f} MB .tfat-v2) "
-        f"in {stats.elapsed_s / 60.0:.2f} min ({stats.facts_per_sec:,.1f} facts/s), "
-        f"recommended_max_hamming={stats.recommended_max_hamming}",
+        f"across {stats.n_shards} shards ({stats.total_bytes / 1e6:.2f} MB .tfat-v2, "
+        f"{stats.total_lex_bytes / 1e6:.2f} MB FLX2) in {stats.elapsed_s / 60.0:.2f} min "
+        f"({stats.facts_per_sec:,.1f} facts/s), max_hamming_v26={stats.recommended_max_hamming_v26}",
         flush=True,
     )
 
-    # Live multi-shard verification with empirically calibrated 5.5M-scale Hamming gate (48):
-    # Measured on 5.5M real en-wiki facts: exact hit=0, cross-domain STEM hit=33, OOD floor=59 -> gate=48.
-    calibrated_5m_gate = min(int(stats.recommended_max_hamming), 48)
-    querier = MultiShardFactAtlasQuerier(ATLAS_DIR)
-    q_exact = querier.query("Avogadro constant", "definition", "physics")
-    sample_ent = sample_entities[0] if sample_entities else "Albert Einstein"
-    q_wiki = querier.query(sample_ent, "definition", "encyclopedia")
-    q_ood = querier.query("Zorblaxian Quantum Hyperwidget 99421", "definition", "encyclopedia")
+    calibrated_gate = recommended_max_hamming_v26(stats.total_slots, stage2_active=True)
+    querier = MultiShardFactAtlasQuerier(ATLAS_DIR, probe_buckets_per_shard=8)
+    v26_cfg = HybridGateConfigV26.for_atlas_scale(stats.total_slots, allow_parametric=False)
 
-    exact_hit_cal = int(q_exact["min_hamming"]) <= calibrated_5m_gate
-    wiki_hit_cal = int(q_wiki["min_hamming"]) == 0
-    ood_hit_cal = int(q_ood["min_hamming"]) <= calibrated_5m_gate
+    q_exact = querier.query_hybrid_v26("Avogadro constant", "value", "chemistry", gate_cfg=v26_cfg)
+    sample_ent = sample_entities[0] if sample_entities else "Albert Einstein"
+    q_wiki = querier.query_hybrid_v26(sample_ent, "definition", "encyclopedia", gate_cfg=v26_cfg)
+    q_ood = querier.query_hybrid_v26("Zorblaxian Quantum Hyperwidget 99421", "definition", "encyclopedia", gate_cfg=v26_cfg)
+    querier.close()
 
     total_dir_mb = sum(p.stat().st_size for p in ATLAS_DIR.rglob("*") if p.is_file()) / 1e6
     summary = {
-        "schema": "pfrt_apex_3b_tfat_atlas_5m_v1",
+        "schema": "pfrt_apex_3b_tfat_atlas_5m_v26",
+        "format": manifest["format"],
         "wiki_parquet_shards_processed": shards_processed,
         "unique_facts": stats.unique_facts,
         "total_slots": stats.total_slots,
         "dedup_skipped": stats.dedup_skipped,
         "n_shards": stats.n_shards,
+        "buckets_per_shard": BUCKETS_PER_SHARD,
         "raw_tfat_mb": round(stats.total_bytes / 1e6, 2),
+        "flx2_lex_mb": round(stats.total_lex_bytes / 1e6, 2),
         "total_output_dir_mb": round(total_dir_mb, 2),
         "recommended_max_hamming": stats.recommended_max_hamming,
-        "calibrated_5m_max_hamming": calibrated_5m_gate,
+        "recommended_max_hamming_v26": calibrated_gate,
         "compile_minutes": round(stats.elapsed_s / 60.0, 2),
         "facts_per_sec": round(stats.facts_per_sec, 1),
         "verify": {
             "exact_avogadro_hamming": q_exact["min_hamming"],
-            "exact_avogadro_hit_calibrated": exact_hit_cal,
+            "exact_avogadro_decision": q_exact["decision"],
             "wiki_sample_entity": sample_ent,
             "wiki_sample_hamming": q_wiki["min_hamming"],
-            "wiki_sample_hit": wiki_hit_cal,
+            "wiki_sample_decision": q_wiki["decision"],
             "ood_hamming": q_ood["min_hamming"],
-            "ood_hit_calibrated": ood_hit_cal,
-            "calibrated_5m_max_hamming": calibrated_5m_gate,
+            "ood_decision": q_ood["decision"],
+            "calibrated_v26_max_hamming": calibrated_gate,
         },
     }
     (WORK_DIR / "atlas_5m_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2), flush=True)
-    assert wiki_hit_cal, f"Expected exact Hamming 0 on wiki sample, got {q_wiki['min_hamming']}"
-    assert exact_hit_cal, f"Expected cross-domain STEM hit <= {calibrated_5m_gate}, got {q_exact['min_hamming']}"
-    assert not ood_hit_cal, f"Expected OOD rejection > {calibrated_5m_gate}, got {q_ood['min_hamming']}"
+    assert q_wiki["min_hamming"] == 0 and q_wiki["decision"] == HybridDecision.ANSWER_GROUNDED.value
+    assert q_exact["decision"] == HybridDecision.ANSWER_GROUNDED.value
+    assert q_ood["decision"] == HybridDecision.ABSTAIN_UNCERTAIN.value
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Kaggle CPU 5M+ .tfat-v2 + FLX2 Fact Atlas Builder (Hybrid v2.6)")
+    parser.add_argument("--self-test", "--dry-run", dest="self_test", action="store_true", help="Run offline self-test")
+    args = parser.parse_args(argv)
+    if args.self_test:
+        print(json.dumps(run_self_test(), indent=2))
+        return 0
+    run_build()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

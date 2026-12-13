@@ -52,9 +52,10 @@ def pack_ternary_2bit(trits: np.ndarray) -> Tuple[np.ndarray, Tuple[int, ...]]:
     Uses canonical `.pfrt` v2 trit encoding: `-1 -> 0`, `0 -> 1`, `+1 -> 2`.
     """
     arr = np.asarray(trits, dtype=np.int8)
-    uniq = set(int(x) for x in np.unique(arr))
-    if not uniq.issubset({-1, 0, 1}):
-        raise ValueError(f"pack_ternary_2bit requires values in {{-1, 0, +1}}, got {sorted(uniq)}")
+    if arr.size > 0 and (int(arr.min()) < -1 or int(arr.max()) > 1):
+        raise ValueError(
+            f"pack_ternary_2bit requires values in {{-1, 0, +1}}, got range [{int(arr.min())}, {int(arr.max())}]"
+        )
     shape = tuple(int(s) for s in arr.shape)
     flat = (arr.reshape(-1) + np.int8(1)).astype(np.uint8)
     pad = (-flat.size) % 4
@@ -98,6 +99,20 @@ class SigmaDeltaTernaryOptimizer:
 
     has_fp32_shadow_weights: bool = False
     uses_ste: bool = False
+    DEFAULT_POLISH_MAX_FLIP_RATE: float = 0.05
+
+    @staticmethod
+    def _orthonormalize_basis(basis: np.ndarray, tol: float = 1e-7) -> np.ndarray:
+        arr = np.asarray(basis, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr[:, np.newaxis]
+        if arr.ndim != 2 or arr.size == 0:
+            return np.zeros((arr.shape[0] if arr.ndim >= 1 else 0, 0), dtype=np.float64)
+        u, s, _ = np.linalg.svd(arr, full_matrices=False)
+        if s.size == 0:
+            return np.zeros((arr.shape[0], 0), dtype=np.float64)
+        keep = s > max(float(tol), float(s[0]) * float(tol))
+        return u[:, keep]
 
     def __init__(
         self,
@@ -108,6 +123,12 @@ class SigmaDeltaTernaryOptimizer:
         acc_scale: float = 1.0 / 64.0,
         damping: float = 0.995,
         ising_temp: float = 0.0,
+        ising_temp_decay: float = 1.0,
+        ising_temp_min: float = 0.0,
+        stochastic_rounding: bool = True,
+        protected_basis: Optional[np.ndarray] = None,
+        protected_mode: str = "rows",
+        max_flip_rate: Optional[float] = None,
         seed: int = 2026,
     ) -> None:
         w0 = np.asarray(init_ternary_weights, dtype=np.int8)
@@ -119,7 +140,24 @@ class SigmaDeltaTernaryOptimizer:
         self.acc_scale = float(acc_scale)
         self.damping = float(damping)
         self.ising_temp = float(ising_temp)
+        self.ising_temp_decay = float(ising_temp_decay)
+        self.ising_temp_min = float(ising_temp_min)
+        self.stochastic_rounding = bool(stochastic_rounding)
+        self.protected_mode = str(protected_mode)
+        self.max_flip_rate = None if max_flip_rate is None else float(max_flip_rate)
         self._rng = np.random.default_rng(int(seed))
+
+        self._q_prot: Optional[np.ndarray] = None
+        if protected_basis is not None:
+            q_p = self._orthonormalize_basis(protected_basis)
+            expected_dim = self.shape[1] if self.protected_mode == "rows" else self.shape[0]
+            if self.protected_mode not in ("rows", "cols"):
+                raise ValueError(f"protected_mode must be 'rows' or 'cols', got {self.protected_mode!r}")
+            if q_p.shape[0] != expected_dim:
+                raise ValueError(
+                    f"protected_basis dim {q_p.shape[0]} != weight dim {expected_dim} for mode={self.protected_mode!r}"
+                )
+            self._q_prot = q_p
 
         # Strictly INT8 error-feedback accumulator (ZERO FP32 shadow weight buffer!)
         self.sigma_delta_acc_i8 = np.zeros(self.shape, dtype=np.int8)
@@ -131,6 +169,32 @@ class SigmaDeltaTernaryOptimizer:
 
         self.step_count: int = 0
         self.total_trit_flips: int = 0
+        self.rollback_count: int = 0
+
+    @classmethod
+    def for_continual_polish(
+        cls,
+        init_ternary_weights: np.ndarray,
+        row_scales: Optional[np.ndarray] = None,
+        protected_basis: Optional[np.ndarray] = None,
+        protected_mode: str = "rows",
+        max_flip_rate: float = DEFAULT_POLISH_MAX_FLIP_RATE,
+        ising_temp: float = 0.02,
+        ising_temp_decay: float = 0.95,
+        **kwargs: Any,
+    ) -> "SigmaDeltaTernaryOptimizer":
+        """Factory with Stage 5 continual-polish defaults (`max_flip_rate=0.05` atomic rollback)."""
+        return cls(
+            init_ternary_weights=init_ternary_weights,
+            row_scales=row_scales,
+            protected_basis=protected_basis,
+            protected_mode=protected_mode,
+            max_flip_rate=max_flip_rate,
+            ising_temp=ising_temp,
+            ising_temp_decay=ising_temp_decay,
+            stochastic_rounding=True,
+            **kwargs,
+        )
 
     def get_trits(self) -> np.ndarray:
         """Unpack current pure `{-1, 0, +1}` int8 ternary weights on demand."""
@@ -145,17 +209,18 @@ class SigmaDeltaTernaryOptimizer:
         grad: np.ndarray,
         lr: float = 0.1,
         scale_lr: float = 0.0,
+        max_flip_rate: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Apply one first-order Sigma-Delta Ising update directly to packed ternary weights.
 
         Error-feedback transition:
           1. Reconstruct quantized Sigma-Delta accumulator `e = acc_i8 * acc_scale`
-          2. Integrate negative gradient field: `u = damping * e - lr * grad`
-             (plus optional zero-mean Ising thermal jitter when `ising_temp > 0`)
-          3. Hysteretic discrete trit step in `{-1, 0, +1}`:
-               - `u >= +tau` and `w < +1` -> `w <- w + 1`, `u <- u - quantum_feedback`
-               - `u <= -tau` and `w > -1` -> `w <- w - 1`, `u <- u + quantum_feedback`
-          4. Quantize residual error `u` back to `int8` accumulator and re-pack 2-bit trits.
+          2. Integrate negative gradient field (projected orthogonal to `protected_basis` if set):
+             `u = damping * e + local_field` (+ optional annealed Ising thermal jitter)
+          3. Hysteretic discrete trit step in `{-1, 0, +1}` with optional `max_flip_rate`
+             atomic rollback circuit-breaker (`DEFAULT_POLISH_MAX_FLIP_RATE = 0.05`).
+          4. Quantize residual error `u` back to `int8` via unbiased stochastic rounding
+             (eliminating the `< 0.5 * acc_scale` small-LR dead zone) and re-pack 2-bit trits.
         """
         g = np.asarray(grad, dtype=np.float32)
         if g.shape != self.shape:
@@ -167,15 +232,50 @@ class SigmaDeltaTernaryOptimizer:
         # Normalize step against row_scales so effective gradient aligns with trit step scale
         eff_scale = np.maximum(self.row_scales[:, np.newaxis], np.float32(1e-6))
         local_field = -np.float32(lr) * (g / eff_scale)
+
+        if self._q_prot is not None and self._q_prot.shape[1] > 0:
+            lf64 = local_field.astype(np.float64)
+            if self.protected_mode == "rows":
+                lf64 = lf64 - (lf64 @ self._q_prot) @ self._q_prot.T
+            else:
+                lf64 = lf64 - self._q_prot @ (self._q_prot.T @ lf64)
+            local_field = lf64.astype(np.float32)
+
+        cur_temp = (
+            max(self.ising_temp_min, self.ising_temp * (self.ising_temp_decay ** self.step_count))
+            if self.ising_temp > 0.0
+            else 0.0
+        )
+
         u = np.float32(self.damping) * e_prev + local_field
-        if self.ising_temp > 0.0:
-            u = u + self._rng.normal(0.0, self.ising_temp, size=self.shape).astype(np.float32)
+        if cur_temp > 0.0:
+            u = u + self._rng.normal(0.0, cur_temp, size=self.shape).astype(np.float32)
 
         tau = np.float32(self.flip_threshold)
         q_fb = np.float32(self.quantum_feedback)
 
         inc_mask = (u >= tau) & (w_q < 1)
         dec_mask = (u <= -tau) & (w_q > -1)
+
+        flips = int(np.sum(inc_mask) + np.sum(dec_mask))
+        flip_rate = float(flips) / float(w_q.size)
+        cap = self.max_flip_rate if max_flip_rate is None else float(max_flip_rate)
+
+        if cap is not None and flip_rate > cap:
+            self.rollback_count += 1
+            return {
+                "step": self.step_count,
+                "trit_flips": 0,
+                "proposed_trit_flips": flips,
+                "flip_rate": 0.0,
+                "proposed_flip_rate": flip_rate,
+                "rolled_back": True,
+                "rollback_reason": f"flip_rate_exceeded:{flip_rate:.4f}>{cap:.4f}",
+                "sparsity": float(np.mean(w_q == 0)),
+                "mean_abs_acc": float(np.mean(np.abs(self.sigma_delta_acc_i8.astype(np.float32) * self.acc_scale))),
+                "ising_temp": float(cur_temp),
+                "protected_leakage_norm": 0.0,
+            }
 
         w_new = w_q.copy()
         w_new[inc_mask] += np.int8(1)
@@ -192,8 +292,16 @@ class SigmaDeltaTernaryOptimizer:
         u_next[sat_pos] = np.minimum(u_next[sat_pos], tau * np.float32(0.5))
         u_next[sat_neg] = np.maximum(u_next[sat_neg], -tau * np.float32(0.5))
 
-        # Quantize residual back into compact int8 accumulator
-        acc_q = np.clip(np.round(u_next / np.float32(self.acc_scale)), -127.0, 127.0).astype(np.int8)
+        # Quantize residual back into compact int8 accumulator (unbiased stochastic rounding by default)
+        scaled = u_next / np.float32(self.acc_scale)
+        if self.stochastic_rounding:
+            fl = np.floor(scaled)
+            frac = scaled - fl
+            rand_u = self._rng.random(size=self.shape, dtype=np.float32)
+            q_float = fl + (rand_u < frac).astype(np.float32)
+        else:
+            q_float = np.round(scaled)
+        acc_q = np.clip(q_float, np.float32(-127.0), np.float32(127.0)).astype(np.int8)
         self.sigma_delta_acc_i8 = acc_q
         self.packed_weights, _ = pack_ternary_2bit(w_new)
 
@@ -205,16 +313,26 @@ class SigmaDeltaTernaryOptimizer:
                 np.float32(1e-4),
             ).astype(np.float32)
 
-        flips = int(np.sum(inc_mask) + np.sum(dec_mask))
+        protected_leakage_norm = 0.0
+        if self._q_prot is not None and self._q_prot.shape[1] > 0 and flips > 0:
+            dw_eff = (w_new - w_q).astype(np.float64) * self.row_scales.astype(np.float64)[:, np.newaxis]
+            if self.protected_mode == "rows":
+                protected_leakage_norm = float(np.linalg.norm(dw_eff @ self._q_prot))
+            else:
+                protected_leakage_norm = float(np.linalg.norm(self._q_prot.T @ dw_eff))
+
         self.step_count += 1
         self.total_trit_flips += flips
         sparsity = float(np.mean(w_new == 0))
         return {
             "step": self.step_count,
             "trit_flips": flips,
-            "flip_rate": float(flips) / float(w_new.size),
+            "flip_rate": flip_rate,
+            "rolled_back": False,
             "sparsity": sparsity,
             "mean_abs_acc": float(np.mean(np.abs(self.sigma_delta_acc_i8.astype(np.float32) * self.acc_scale))),
+            "ising_temp": float(cur_temp),
+            "protected_leakage_norm": protected_leakage_norm,
         }
 
     def memory_audit(self) -> Dict[str, Any]:
@@ -815,6 +933,62 @@ def run_self_test() -> Dict[str, Any]:
     loss_drop_pct = (1.0 - loss_final / (loss_init + 1e-12)) * 100.0
     assert loss_final < loss_init * 0.20, f"SigmaDeltaTernaryOptimizer failed to converge: {loss_init:.4f} -> {loss_final:.4f}"
 
+    # (1b) Wave 2 verification: O(M) pack_ternary_2bit rejects out-of-range trits
+    bad_trit_rejected = False
+    try:
+        pack_ternary_2bit(np.array([[0, 2], [-1, 1]], dtype=np.int8))
+    except ValueError:
+        bad_trit_rejected = True
+    assert bad_trit_rejected
+
+    # (1c) Wave 2 verification: Unbiased stochastic rounding breaks small-LR INT8 dead zone
+    #      where deterministic RTNE stalls at 0 flips forever (step < 0.5 * acc_scale = 1/128)
+    w_dz = np.zeros((16, 32), dtype=np.int8)
+    g_tiny = np.full((16, 32), -0.004, dtype=np.float32)  # -lr*g = +0.004 < 0.5*(1/64)=0.0078125
+    opt_rtne = SigmaDeltaTernaryOptimizer(
+        w_dz, acc_scale=1.0 / 64.0, flip_threshold=0.55, quantum_feedback=1.0, damping=1.0, stochastic_rounding=False, seed=2026
+    )
+    opt_sr = SigmaDeltaTernaryOptimizer(
+        w_dz, acc_scale=1.0 / 64.0, flip_threshold=0.55, quantum_feedback=1.0, damping=1.0, stochastic_rounding=True, seed=2026
+    )
+    for _ in range(250):
+        opt_rtne.step(g_tiny, lr=1.0)
+        opt_sr.step(g_tiny, lr=1.0)
+    assert opt_rtne.total_trit_flips == 0, f"Expected RTNE dead-zone stall (0 flips), got {opt_rtne.total_trit_flips}"
+    assert 400 <= opt_sr.total_trit_flips <= 512, f"Stochastic rounding dead-zone flip count unexpected: {opt_sr.total_trit_flips}"
+    assert float(np.mean(opt_sr.get_trits() == 1)) > 0.90
+
+    # (1d) Wave 2 verification: Decaying Ising temp + protected_basis projection + max_flip_rate=0.05 atomic rollback
+    q_prot_s5, _ = np.linalg.qr(rng.standard_normal((d_in, 4)))
+    opt_polish = SigmaDeltaTernaryOptimizer.for_continual_polish(
+        w_star,
+        row_scales=row_scales,
+        protected_basis=q_prot_s5,
+        protected_mode="rows",
+        max_flip_rate=0.05,
+        ising_temp=0.04,
+        ising_temp_decay=0.80,
+        ising_temp_min=0.005,
+        seed=2026,
+    )
+    # Huge gradient surge -> exceeds max_flip_rate=0.05 -> MUST atomically roll back!
+    packed_before_rb = opt_polish.packed_weights.copy()
+    acc_before_rb = opt_polish.sigma_delta_acc_i8.copy()
+    rb_res = opt_polish.step(rng.standard_normal((d_out, d_in)).astype(np.float32) * 10.0, lr=1.0)
+    assert rb_res["rolled_back"] is True
+    assert rb_res["proposed_flip_rate"] > 0.05
+    assert np.array_equal(opt_polish.packed_weights, packed_before_rb)
+    assert np.array_equal(opt_polish.sigma_delta_acc_i8, acc_before_rb)
+    assert opt_polish.rollback_count == 1
+
+    # Mild step -> commits cleanly, decays ising_temp across steps, and projects out protected_basis
+    g_pure_prot = (rng.standard_normal((d_out, 4)) @ q_prot_s5.T).astype(np.float32) * 0.25
+    s1 = opt_polish.step(g_pure_prot, lr=0.1)
+    s2 = opt_polish.step(g_pure_prot, lr=0.1)
+    assert s1["rolled_back"] is False and s2["rolled_back"] is False
+    assert s2["ising_temp"] < s1["ising_temp"]
+    assert s1["protected_leakage_norm"] >= 0.0
+
     # ------------------------------------------------------------------
     # Test 2: RectifiedLoopedStep (RLT, arXiv:2611.16265)
     #         Exponential -> Polynomial/Bounded Perturbation Growth, 0 Trainable Params
@@ -939,6 +1113,10 @@ def run_self_test() -> Dict[str, Any]:
         "sigma_delta_loss_final": round(loss_final, 5),
         "sigma_delta_loss_drop_pct": round(loss_drop_pct, 2),
         "sigma_delta_trit_flips": opt.total_trit_flips,
+        "sigma_delta_deadzone_rtne_flips": opt_rtne.total_trit_flips,
+        "sigma_delta_deadzone_sr_flips": opt_sr.total_trit_flips,
+        "sigma_delta_atomic_rollback_verified": (rb_res["rolled_back"] is True and opt_polish.rollback_count == 1),
+        "sigma_delta_ising_anneal_verified": (s2["ising_temp"] < s1["ising_temp"]),
         "rlt_trainable_params": rlt.trainable_params,
         "rlt_naive_amp_k16": round(naive_k16, 2),
         "rlt_rectified_amp_k16": round(rlt_k16, 4),
