@@ -13,6 +13,7 @@
 //!    dequantize, direct INT4/INT8 x INT8 AVX2 attention scoring (`>3.55x` real RAM cut, `>0.993`
 //!    score cosine), and direct AVX2+FMA weighted value accumulation without FP32 expansion.
 
+use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 
 pub const DSTR_MAGIC: &[u8; 4] = b"DSTR";
@@ -335,8 +336,27 @@ unsafe fn densesteer_cosine_avx2(hidden: &[f32], vec: &[f32]) -> f32 {
 }
 
 // ============================================================================
-// 2. Zero-Alloc AntislopBacktracker
+// 2. Scoped Zero-Alloc AntislopBacktracker + ThinkingBudgetGuard + NgramLoopBreaker
 // ============================================================================
+
+/// Active syntax-aware region where `AntislopBacktracker` automatically bypasses
+/// phrase rollback so code, JSON tool calls, `SEARCH/REPLACE` diffs, and verbatim
+/// quotes are never corrupted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BypassRegion {
+    None,
+    CodeFence,
+    JsonToolCall,
+    SearchReplaceDiff,
+    VerbatimQuote,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffBypassState {
+    Inactive,
+    InsideDiff,
+    AwaitReplaceWord,
+}
 
 /// Deterministic Antislop token-stream phrase backtracking sampler guard.
 #[derive(Clone, Debug)]
@@ -350,9 +370,24 @@ pub struct AntislopRule {
 pub struct AntislopBacktracker {
     pub rules: Vec<AntislopRule>,
     pub backtracks_triggered: usize,
+    pub bypassed_tokens: usize,
     last_bytes: [bool; 256],
     cached_rules_len: usize,
     tail_buf: String,
+    // Scoped syntax auto-bypass state
+    in_code_fence: bool,
+    diff_state: DiffBypassState,
+    in_tool_call_tag: bool,
+    json_brace_depth: usize,
+    in_json_string: bool,
+    json_escape: bool,
+    in_verbatim_quote: bool,
+    quote_escape: bool,
+    backtick_run: usize,
+    lt_run: usize,
+    gt_run: usize,
+    tag_tail: String,
+    prose_safe_start: usize,
 }
 
 impl AntislopBacktracker {
@@ -361,9 +396,23 @@ impl AntislopBacktracker {
         let mut guard = Self {
             rules,
             backtracks_triggered: 0,
+            bypassed_tokens: 0,
             last_bytes: [false; 256],
             cached_rules_len: 0,
             tail_buf: String::with_capacity(128),
+            in_code_fence: false,
+            diff_state: DiffBypassState::Inactive,
+            in_tool_call_tag: false,
+            json_brace_depth: 0,
+            in_json_string: false,
+            json_escape: false,
+            in_verbatim_quote: false,
+            quote_escape: false,
+            backtick_run: 0,
+            lt_run: 0,
+            gt_run: 0,
+            tag_tail: String::with_capacity(32),
+            prose_safe_start: 0,
         };
         guard.rebuild_lut();
         guard
@@ -390,6 +439,45 @@ impl AntislopBacktracker {
         Self::from_rules(rules)
     }
 
+    /// Current active syntax bypass region (if any).
+    #[inline]
+    pub fn active_bypass_region(&self) -> BypassRegion {
+        if self.diff_state != DiffBypassState::Inactive {
+            BypassRegion::SearchReplaceDiff
+        } else if self.in_code_fence {
+            BypassRegion::CodeFence
+        } else if self.in_tool_call_tag || self.json_brace_depth > 0 {
+            BypassRegion::JsonToolCall
+        } else if self.in_verbatim_quote {
+            BypassRegion::VerbatimQuote
+        } else {
+            BypassRegion::None
+        }
+    }
+
+    /// Returns `true` when phrase backtracking is currently bypassed due to structured syntax.
+    #[inline]
+    pub fn is_bypassed(&self) -> bool {
+        self.active_bypass_region() != BypassRegion::None
+    }
+
+    /// Reset all syntax-region bypass state (e.g. between independent turns or requests).
+    pub fn reset_syntax_state(&mut self) {
+        self.in_code_fence = false;
+        self.diff_state = DiffBypassState::Inactive;
+        self.in_tool_call_tag = false;
+        self.json_brace_depth = 0;
+        self.in_json_string = false;
+        self.json_escape = false;
+        self.in_verbatim_quote = false;
+        self.quote_escape = false;
+        self.backtick_run = 0;
+        self.lt_run = 0;
+        self.gt_run = 0;
+        self.tag_tail.clear();
+        self.prose_safe_start = 0;
+    }
+
     #[inline]
     fn rebuild_lut(&mut self) {
         self.last_bytes = [false; 256];
@@ -401,15 +489,193 @@ impl AntislopBacktracker {
         self.cached_rules_len = self.rules.len();
     }
 
-    /// Push a newly sampled token piece; if the trailing window matches a banned slop phrase,
+    /// Advance the scoped syntax-region state machine across `token`.
+    /// Returns `true` if `token` belongs to (or enters/exits) any protected syntax region.
+    fn advance_syntax_state(&mut self, token: &str) -> bool {
+        let mut touched_bypass = false;
+
+        // Handle split `">>>>>>>"` followed by `"REPLACE"` as a single closing diff marker.
+        if self.diff_state == DiffBypassState::AwaitReplaceWord {
+            let trimmed = token.trim();
+            if trimmed.eq_ignore_ascii_case("REPLACE")
+                || trimmed.starts_with("REPLACE")
+            {
+                self.diff_state = DiffBypassState::Inactive;
+                self.lt_run = 0;
+                self.gt_run = 0;
+                return true;
+            } else {
+                // Closing line already ended before this token; resume normal scanning.
+                self.diff_state = DiffBypassState::Inactive;
+            }
+        }
+
+        if self.is_bypassed() {
+            touched_bypass = true;
+        }
+
+        // Maintain a small lowercase tail for `<tool_call>` / `</tool_call>` detection.
+        for ch in token.chars() {
+            let lc = ch.to_ascii_lowercase();
+            self.tag_tail.push(lc);
+            if self.tag_tail.len() > 24 {
+                let drain_to = self.tag_tail.len() - 24;
+                self.tag_tail.drain(..drain_to);
+            }
+            if self.diff_state == DiffBypassState::Inactive && !self.in_code_fence {
+                if self.tag_tail.ends_with("<tool_call>") {
+                    self.in_tool_call_tag = true;
+                    touched_bypass = true;
+                } else if self.in_tool_call_tag && self.tag_tail.ends_with("</tool_call>") {
+                    self.in_tool_call_tag = false;
+                    touched_bypass = true;
+                }
+            }
+
+            // 1. Track `<<<<<<<` / `>>>>>>>` SEARCH/REPLACE diff markers (highest priority).
+            if ch == '<' {
+                self.lt_run += 1;
+                self.gt_run = 0;
+                self.backtick_run = 0;
+                if self.lt_run == 7 && !self.in_code_fence {
+                    self.diff_state = DiffBypassState::InsideDiff;
+                    touched_bypass = true;
+                }
+            } else if ch == '>' {
+                self.gt_run += 1;
+                self.lt_run = 0;
+                self.backtick_run = 0;
+                if self.gt_run == 7 && self.diff_state == DiffBypassState::InsideDiff {
+                    self.diff_state = DiffBypassState::AwaitReplaceWord;
+                    touched_bypass = true;
+                }
+            } else {
+                self.lt_run = 0;
+                self.gt_run = 0;
+            }
+
+            if self.diff_state == DiffBypassState::InsideDiff {
+                touched_bypass = true;
+                continue;
+            }
+            if self.diff_state == DiffBypassState::AwaitReplaceWord {
+                touched_bypass = true;
+                if ch == '\n' {
+                    self.diff_state = DiffBypassState::Inactive;
+                }
+                continue;
+            }
+
+            // 2. Track triple-backtick code fences ```` ``` ````
+            if ch == '`' {
+                self.backtick_run += 1;
+                if self.backtick_run == 3 {
+                    self.in_code_fence = !self.in_code_fence;
+                    self.backtick_run = 0;
+                    touched_bypass = true;
+                }
+                if self.in_code_fence {
+                    touched_bypass = true;
+                }
+                continue;
+            } else {
+                self.backtick_run = 0;
+            }
+
+            if self.in_code_fence {
+                touched_bypass = true;
+                continue;
+            }
+
+            // 3. Track `{...}` JSON / tool_calls objects (outside verbatim quotes unless already in JSON)
+            if self.json_brace_depth > 0 {
+                touched_bypass = true;
+                if self.in_json_string {
+                    if self.json_escape {
+                        self.json_escape = false;
+                    } else if ch == '\\' {
+                        self.json_escape = true;
+                    } else if ch == '"' {
+                        self.in_json_string = false;
+                    }
+                } else {
+                    match ch {
+                        '"' => {
+                            self.in_json_string = true;
+                            self.json_escape = false;
+                        }
+                        '{' => {
+                            self.json_brace_depth += 1;
+                        }
+                        '}' => {
+                            self.json_brace_depth = self.json_brace_depth.saturating_sub(1);
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+
+            if !self.in_verbatim_quote && ch == '{' {
+                self.json_brace_depth = 1;
+                self.in_json_string = false;
+                self.json_escape = false;
+                touched_bypass = true;
+                continue;
+            }
+
+            if self.in_tool_call_tag {
+                touched_bypass = true;
+                continue;
+            }
+
+            // 4. Track `"..."` verbatim quotes in prose
+            if self.in_verbatim_quote {
+                touched_bypass = true;
+                if self.quote_escape {
+                    self.quote_escape = false;
+                } else if ch == '\\' {
+                    self.quote_escape = true;
+                } else if ch == '"' {
+                    self.in_verbatim_quote = false;
+                }
+            } else if ch == '"' {
+                self.in_verbatim_quote = true;
+                self.quote_escape = false;
+                touched_bypass = true;
+            }
+        }
+
+        // If `">>>>>>> REPLACE"` appeared together in one token, finish the diff block cleanly now.
+        if self.diff_state == DiffBypassState::AwaitReplaceWord
+            && token.to_ascii_uppercase().contains("REPLACE")
+        {
+            self.diff_state = DiffBypassState::Inactive;
+        }
+
+        touched_bypass || self.is_bypassed()
+    }
+
+    /// Push a newly sampled token piece; if the trailing prose window matches a banned slop phrase,
     /// roll back the offending tokens and emit the clean replacement (if non-empty).
-    /// Returns `true` if a backtrack fired. Zero scratch heap allocations in the hot path.
+    /// Automatically bypasses rollback inside code fences, JSON/tool_calls, SEARCH/REPLACE diffs,
+    /// and verbatim `"..."` quotes. Returns `true` if a backtrack fired.
     #[inline]
     pub fn push_token(&mut self, stream: &mut Vec<String>, token: &str) -> bool {
         if self.rules.len() != self.cached_rules_len {
             self.rebuild_lut();
         }
         stream.push(token.to_string());
+
+        if self.advance_syntax_state(token) {
+            self.bypassed_tokens += 1;
+            self.prose_safe_start = stream.len();
+            return false;
+        }
+
+        if self.prose_safe_start > stream.len() {
+            self.prose_safe_start = stream.len();
+        }
 
         // Fast O(1) reject: if none of the bytes in the newly pushed token match any rule's
         // terminating byte, no newly completed phrase can end inside this token.
@@ -424,9 +690,9 @@ impl AntislopBacktracker {
             return false;
         }
 
-        // Materialize trailing 6-token lowercase window into reusable scratch buffer (zero alloc).
+        // Materialize trailing <=6 prose-only tokens into reusable scratch buffer (zero alloc).
         self.tail_buf.clear();
-        let win_start = stream.len().saturating_sub(6);
+        let win_start = stream.len().saturating_sub(6).max(self.prose_safe_start);
         for (idx, piece) in stream[win_start..].iter().enumerate() {
             if idx > 0 {
                 self.tail_buf.push(' ');
@@ -435,9 +701,13 @@ impl AntislopBacktracker {
                 self.tail_buf.push(ch.to_ascii_lowercase());
             }
         }
+        let prose_avail = stream.len().saturating_sub(self.prose_safe_start);
         for rule in &self.rules {
             if self.tail_buf.contains(rule.banned_phrase_lower.as_str()) {
-                let drop_n = rule.backtrack_tokens.min(stream.len());
+                let drop_n = rule.backtrack_tokens.min(prose_avail);
+                if drop_n == 0 {
+                    continue;
+                }
                 let new_len = stream.len() - drop_n;
                 stream.truncate(new_len);
                 if !rule.replacement_token.is_empty() {
@@ -448,6 +718,305 @@ impl AntislopBacktracker {
             }
         }
         false
+    }
+}
+
+// ============================================================================
+// 2b. Thinking-Budget Cutoff, `/no_think` Guard & N-Gram Loop Breaker
+// ============================================================================
+
+/// Default thinking-budget ratio (`0.70` of `max_tokens`, configurable in `[0.65, 0.75]`).
+pub const DEFAULT_THINK_BUDGET_RATIO: f32 = 0.70;
+pub const MIN_THINK_BUDGET_RATIO: f32 = 0.65;
+pub const MAX_THINK_BUDGET_RATIO: f32 = 0.75;
+
+/// Action returned by `ThinkingBudgetGuard::observe_token`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThinkingAction {
+    /// Emit token normally.
+    Continue,
+    /// Thinking budget exhausted inside `<think>` — close immediately with `</think>` so the
+    /// remaining ~30% token budget produces a complete final answer instead of a blank reply.
+    ForceCloseThink,
+    /// `/no_think` mode active — suppress `<think>` emission completely (`0` thinking tokens).
+    SuppressThink,
+}
+
+/// Deterministic thinking-budget and `/no_think` sampler guard.
+#[derive(Clone, Debug)]
+pub struct ThinkingBudgetGuard {
+    max_tokens: usize,
+    think_ratio: f32,
+    no_think: bool,
+    in_think: bool,
+    think_closed: bool,
+    think_tokens_emitted: usize,
+    total_tokens_emitted: usize,
+    forced_close_triggered: bool,
+}
+
+impl ThinkingBudgetGuard {
+    /// Create a guard with the default `0.70` thinking-budget ratio.
+    pub fn new(max_tokens: usize, no_think: bool) -> Self {
+        Self::with_ratio(max_tokens, DEFAULT_THINK_BUDGET_RATIO, no_think)
+    }
+
+    /// Create a guard with a custom ratio clamped safely to `[0.65, 0.75]`.
+    pub fn with_ratio(max_tokens: usize, think_ratio: f32, no_think: bool) -> Self {
+        let clamped = if think_ratio.is_finite() {
+            think_ratio.clamp(MIN_THINK_BUDGET_RATIO, MAX_THINK_BUDGET_RATIO)
+        } else {
+            DEFAULT_THINK_BUDGET_RATIO
+        };
+        Self {
+            max_tokens,
+            think_ratio: clamped,
+            no_think,
+            in_think: false,
+            think_closed: no_think,
+            think_tokens_emitted: 0,
+            total_tokens_emitted: 0,
+            forced_close_triggered: false,
+        }
+    }
+
+    /// Detect whether user text contains an explicit `/no_think` directive.
+    pub fn has_no_think_directive(text: &str) -> bool {
+        for tok in text.split_whitespace() {
+            if tok.eq_ignore_ascii_case("/no_think") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Strip `/no_think` directive tokens cleanly from user prompt text.
+    pub fn strip_no_think_directive(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for tok in text.split_whitespace() {
+            if tok.eq_ignore_ascii_case("/no_think") {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(tok);
+        }
+        out
+    }
+
+    /// Maximum tokens permitted inside `<think>...</think>` (`0` when `/no_think` is enabled).
+    #[inline]
+    pub fn think_token_budget(&self) -> usize {
+        if self.no_think || self.max_tokens <= 1 {
+            return 0;
+        }
+        let budget = ((self.max_tokens as f32) * self.think_ratio).floor() as usize;
+        budget.max(1).min(self.max_tokens.saturating_sub(1))
+    }
+
+    #[inline]
+    pub fn think_ratio(&self) -> f32 {
+        self.think_ratio
+    }
+
+    #[inline]
+    pub fn is_no_think(&self) -> bool {
+        self.no_think
+    }
+
+    #[inline]
+    pub fn is_in_think(&self) -> bool {
+        self.in_think
+    }
+
+    #[inline]
+    pub fn think_tokens_emitted(&self) -> usize {
+        self.think_tokens_emitted
+    }
+
+    #[inline]
+    pub fn total_tokens_emitted(&self) -> usize {
+        self.total_tokens_emitted
+    }
+
+    #[inline]
+    pub fn forced_close_triggered(&self) -> bool {
+        self.forced_close_triggered
+    }
+
+    /// Observe a generated token piece and decide whether to continue, suppress `<think>`,
+    /// or force-close `</think>` upon hitting the thinking-budget cutoff.
+    pub fn observe_token(&mut self, piece: &str) -> ThinkingAction {
+        if self.no_think {
+            if piece.contains("<think>") || piece.contains("</think>") {
+                return ThinkingAction::SuppressThink;
+            }
+            self.total_tokens_emitted += 1;
+            return ThinkingAction::Continue;
+        }
+
+        let opens = piece.contains("<think>");
+        let closes = piece.contains("</think>");
+
+        if opens && !self.think_closed {
+            self.in_think = true;
+            if closes {
+                self.in_think = false;
+                self.think_closed = true;
+            }
+            self.total_tokens_emitted += 1;
+            return ThinkingAction::Continue;
+        }
+
+        if closes && self.in_think {
+            self.in_think = false;
+            self.think_closed = true;
+            self.total_tokens_emitted += 1;
+            return ThinkingAction::Continue;
+        }
+
+        self.total_tokens_emitted += 1;
+        if self.in_think && !self.think_closed {
+            self.think_tokens_emitted += 1;
+            if self.think_tokens_emitted >= self.think_token_budget() {
+                self.in_think = false;
+                self.think_closed = true;
+                self.forced_close_triggered = true;
+                return ThinkingAction::ForceCloseThink;
+            }
+        }
+        ThinkingAction::Continue
+    }
+}
+
+/// Deterministic `n`-gram & short-cycle repetition loop breaker.
+///
+/// Halts degenerate decoding loops (e.g. `A A A`, `A B A B A B`, or repeated `n`-grams)
+/// cleanly with zero infinite loops.
+#[derive(Clone, Debug)]
+pub struct NgramLoopBreaker {
+    ngram_size: usize,
+    max_repeats: usize,
+    history: Vec<u64>,
+    ngram_counts: HashMap<u64, usize>,
+    loop_detected: bool,
+    detected_period: Option<usize>,
+}
+
+impl NgramLoopBreaker {
+    /// Construct a loop breaker catching `n`-grams repeated `>= max_repeats` times or
+    /// consecutive periodic tail cycles of period `1..=ngram_size` repeated `>= max_repeats` times.
+    pub fn new(ngram_size: usize, max_repeats: usize) -> Self {
+        Self {
+            ngram_size: ngram_size.max(1),
+            max_repeats: max_repeats.max(2),
+            history: Vec::with_capacity(256),
+            ngram_counts: HashMap::new(),
+            loop_detected: false,
+            detected_period: None,
+        }
+    }
+
+    /// Default production Apex configuration (`4`-gram, `3` repeats).
+    pub fn default_apex() -> Self {
+        Self::new(4, 3)
+    }
+
+    #[inline]
+    pub fn loop_detected(&self) -> bool {
+        self.loop_detected
+    }
+
+    #[inline]
+    pub fn detected_period(&self) -> Option<usize> {
+        self.detected_period
+    }
+
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.ngram_counts.clear();
+        self.loop_detected = false;
+        self.detected_period = None;
+    }
+
+    #[inline]
+    fn fnv1a_piece(piece: &str) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in piece.trim().bytes() {
+            h ^= b.to_ascii_lowercase() as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    #[inline]
+    fn hash_slice(xs: &[u64]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &x in xs {
+            h ^= x;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    fn push_symbol(&mut self, sym: u64) -> bool {
+        self.history.push(sym);
+        let len = self.history.len();
+
+        // 1. Check consecutive periodic tail cycles of period p in 1..=ngram_size
+        let max_p = self.ngram_size.min(len / self.max_repeats);
+        for p in 1..=max_p {
+            let needed = p * self.max_repeats;
+            if len < needed {
+                continue;
+            }
+            let base = len - needed;
+            let mut all_match = true;
+            for rep in 1..self.max_repeats {
+                let s0 = &self.history[base..base + p];
+                let sr = &self.history[base + rep * p..base + (rep + 1) * p];
+                if s0 != sr {
+                    all_match = false;
+                    break;
+                }
+            }
+            if all_match {
+                self.loop_detected = true;
+                self.detected_period = Some(p);
+                return true;
+            }
+        }
+
+        // 2. Check exact trailing n-gram frequency across the stream
+        if len >= self.ngram_size {
+            let ng_hash = Self::hash_slice(&self.history[len - self.ngram_size..len]);
+            let count = self.ngram_counts.entry(ng_hash).or_insert(0);
+            *count += 1;
+            if *count >= self.max_repeats {
+                self.loop_detected = true;
+                self.detected_period = Some(self.ngram_size);
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Observe a discrete token ID. Returns `true` if a repetition loop is detected.
+    #[inline]
+    pub fn push_token_id(&mut self, token_id: usize) -> bool {
+        self.push_symbol((token_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A)
+    }
+
+    /// Observe a text piece. Returns `true` if a repetition loop is detected.
+    #[inline]
+    pub fn push_piece(&mut self, piece: &str) -> bool {
+        if piece.trim().is_empty() {
+            return self.loop_detected;
+        }
+        let h = Self::fnv1a_piece(piece);
+        self.push_symbol(h)
     }
 }
 
@@ -463,6 +1032,14 @@ pub struct Kv4RlBlock {
     pub dim: usize,
     pub sink_tokens: usize,
     pub recent_tokens: usize,
+    /// Optional context ceiling (`0` = unbounded). When `seq_len > max_context_len`,
+    /// `push_kv_sliding` / `evict_sliding_window` preserve `0..sink_tokens` and evict
+    /// the oldest bulk INT4 entries while keeping `recent_tokens` intact in INT8.
+    pub max_context_len: usize,
+    /// Cumulative number of bulk/stale KV entries evicted via sliding window.
+    pub total_evicted: usize,
+    target_sink_tokens: usize,
+    target_recent_tokens: usize,
     /// Per-token symmetric scale stored as true 2-byte IEEE-754 binary16 (`u16`).
     pub scales_f16: Vec<u16>,
     /// INT8 rows for `[0..sink_tokens]` and `[seq_len - recent_tokens .. seq_len]`.
@@ -519,6 +1096,10 @@ impl Kv4RlBlock {
                     dim,
                     sink_tokens: sink,
                     recent_tokens: recent,
+                    max_context_len: 0,
+                    total_evicted: 0,
+                    target_sink_tokens: sink_tokens,
+                    target_recent_tokens: recent_tokens,
                     scales_f16,
                     protected_i8,
                     bulk_u4_packed,
@@ -569,6 +1150,10 @@ impl Kv4RlBlock {
             dim,
             sink_tokens: sink,
             recent_tokens: recent,
+            max_context_len: 0,
+            total_evicted: 0,
+            target_sink_tokens: sink_tokens,
+            target_recent_tokens: recent_tokens,
             scales_f16,
             protected_i8,
             bulk_u4_packed,
@@ -774,6 +1359,195 @@ impl Kv4RlBlock {
     pub fn compression_vs_bf16(&self) -> f32 {
         let bf16_bytes = (self.seq_len * self.dim * 2) as f32;
         bf16_bytes / (self.compressed_bytes().max(1) as f32)
+    }
+
+    /// Construct an empty sliding-window `Kv4RlBlock` with bounded `max_context_len`.
+    pub fn new_sliding(
+        dim: usize,
+        sink_tokens: usize,
+        recent_tokens: usize,
+        max_context_len: usize,
+    ) -> Self {
+        assert!(dim > 0 && dim % 2 == 0, "Kv4RlBlock dim must be positive and even");
+        let cap_prot = sink_tokens.saturating_add(recent_tokens);
+        let cap_bulk = max_context_len.saturating_sub(cap_prot);
+        Self {
+            seq_len: 0,
+            dim,
+            sink_tokens: 0,
+            recent_tokens: 0,
+            max_context_len,
+            total_evicted: 0,
+            target_sink_tokens: sink_tokens,
+            target_recent_tokens: recent_tokens,
+            scales_f16: Vec::with_capacity(max_context_len.min(4096)),
+            protected_i8: Vec::with_capacity(cap_prot.saturating_mul(dim)),
+            bulk_u4_packed: Vec::with_capacity(cap_bulk.min(4096).saturating_mul(dim / 2)),
+        }
+    }
+
+    /// Configure a maximum context ceiling on an existing `Kv4RlBlock` and evict immediately if needed.
+    pub fn with_max_context_len(mut self, max_context_len: usize) -> Self {
+        self.max_context_len = max_context_len;
+        if max_context_len > 0 && self.seq_len > max_context_len {
+            self.evict_sliding_window(max_context_len);
+        }
+        self
+    }
+
+    /// Evict oldest bulk entries beyond `max_len` while preserving `0..sink_tokens` verbatim
+    /// and keeping `recent_tokens` intact in INT8. Returns the number of evicted tokens.
+    pub fn evict_sliding_window(&mut self, max_len: usize) -> usize {
+        if max_len == 0 || self.seq_len <= max_len {
+            return 0;
+        }
+        let d = self.dim;
+        let half_d = d / 2;
+        let protected_floor = self.sink_tokens;
+        let target_len = max_len.max(protected_floor);
+        let excess = self.seq_len.saturating_sub(target_len);
+        if excess == 0 {
+            return 0;
+        }
+
+        let bulk_rows = self
+            .seq_len
+            .saturating_sub(self.sink_tokens)
+            .saturating_sub(self.recent_tokens);
+        let drop_bulk = excess.min(bulk_rows);
+        if drop_bulk > 0 {
+            self.bulk_u4_packed.drain(0..drop_bulk * half_d);
+            self.scales_f16
+                .drain(self.sink_tokens..self.sink_tokens + drop_bulk);
+            self.seq_len -= drop_bulk;
+            self.total_evicted += drop_bulk;
+        }
+
+        // If max_len is tighter than sink + recent, trim oldest recent rows after draining bulk
+        // while still strictly preserving `0..sink_tokens`.
+        let rem_excess = self.seq_len.saturating_sub(target_len);
+        let drop_recent = rem_excess.min(self.recent_tokens);
+        if drop_recent > 0 {
+            let start_i8 = self.sink_tokens * d;
+            let end_i8 = (self.sink_tokens + drop_recent) * d;
+            self.protected_i8.drain(start_i8..end_i8);
+            self.scales_f16
+                .drain(self.sink_tokens..self.sink_tokens + drop_recent);
+            self.recent_tokens -= drop_recent;
+            self.seq_len -= drop_recent;
+            self.total_evicted += drop_recent;
+        }
+
+        drop_bulk + drop_recent
+    }
+
+    /// Incrementally append one FP32 KV token row (`len == dim`) using sink+recent INT8 + bulk INT4
+    /// layout, automatically evicting the oldest bulk entries if `max_context_len` is exceeded.
+    /// Returns the number of evicted tokens (`0` when below ceiling).
+    pub fn push_kv_sliding(&mut self, row: &[f32]) -> usize {
+        assert_eq!(row.len(), self.dim, "Kv4RlBlock::push_kv_sliding dim mismatch");
+        let d = self.dim;
+        let half_d = d / 2;
+
+        let mut max_abs = 0.0f32;
+        for &v in row {
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+
+        if self.sink_tokens < self.target_sink_tokens {
+            // Still populating protected attention sinks [0..target_sink_tokens]
+            let s = (max_abs / 127.0).max(1e-6);
+            let s_h = f32_to_f16_ties_even(s);
+            let inv = 1.0 / f16_to_f32(s_h).max(1e-7);
+            self.scales_f16.push(s_h);
+            for &v in row {
+                self.protected_i8
+                    .push((v * inv).round().clamp(-127.0, 127.0) as i8);
+            }
+            self.sink_tokens += 1;
+            self.seq_len += 1;
+        } else if self.target_recent_tokens == 0 {
+            // No recent INT8 window configured: pack directly into bulk INT4
+            let s = (max_abs / 7.0).max(1e-6);
+            let s_h = f32_to_f16_ties_even(s);
+            let inv = 1.0 / f16_to_f32(s_h).max(1e-7);
+            self.scales_f16.push(s_h);
+            let mut j = 0usize;
+            while j < d {
+                let q0 = ((row[j] * inv).round().clamp(-7.0, 7.0) as i32 + 8) as u8;
+                let q1 = ((row[j + 1] * inv).round().clamp(-7.0, 7.0) as i32 + 8) as u8;
+                self.bulk_u4_packed.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                j += 2;
+            }
+            self.seq_len += 1;
+        } else if self.recent_tokens < self.target_recent_tokens {
+            // Still filling recent INT8 window
+            let s = (max_abs / 127.0).max(1e-6);
+            let s_h = f32_to_f16_ties_even(s);
+            let inv = 1.0 / f16_to_f32(s_h).max(1e-7);
+            self.scales_f16.push(s_h);
+            for &v in row {
+                self.protected_i8
+                    .push((v * inv).round().clamp(-127.0, 127.0) as i8);
+            }
+            self.recent_tokens += 1;
+            self.seq_len += 1;
+        } else {
+            // Graduate oldest recent INT8 row into bulk INT4, shift recent window, write new INT8 row
+            let grad_seq_pos = self.seq_len - self.recent_tokens;
+            let grad_scale = self.scale_at(grad_seq_pos);
+            let prot_recent_start = self.sink_tokens * d;
+            let mut grad_max_abs = 0.0f32;
+            for j in 0..d {
+                let val = (self.protected_i8[prot_recent_start + j] as f32) * grad_scale;
+                let a = val.abs();
+                if a > grad_max_abs {
+                    grad_max_abs = a;
+                }
+            }
+            let s4 = (grad_max_abs / 7.0).max(1e-6);
+            let s4_h = f32_to_f16_ties_even(s4);
+            let inv4 = 1.0 / f16_to_f32(s4_h).max(1e-7);
+            self.bulk_u4_packed.reserve(half_d);
+            let mut j = 0usize;
+            while j < d {
+                let v0 = (self.protected_i8[prot_recent_start + j] as f32) * grad_scale;
+                let v1 = (self.protected_i8[prot_recent_start + j + 1] as f32) * grad_scale;
+                let q0 = ((v0 * inv4).round().clamp(-7.0, 7.0) as i32 + 8) as u8;
+                let q1 = ((v1 * inv4).round().clamp(-7.0, 7.0) as i32 + 8) as u8;
+                self.bulk_u4_packed.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                j += 2;
+            }
+            self.scales_f16[grad_seq_pos] = s4_h;
+
+            // Shift remaining recent rows left by 1 row in-place (zero allocation)
+            let prot_total = self.protected_i8.len();
+            if self.recent_tokens > 1 {
+                self.protected_i8
+                    .copy_within(prot_recent_start + d..prot_total, prot_recent_start);
+            }
+
+            // Write new token into the tail recent slot
+            let s_new = (max_abs / 127.0).max(1e-6);
+            let s_new_h = f32_to_f16_ties_even(s_new);
+            let inv_new = 1.0 / f16_to_f32(s_new_h).max(1e-7);
+            let tail_off = prot_total - d;
+            for j in 0..d {
+                self.protected_i8[tail_off + j] =
+                    (row[j] * inv_new).round().clamp(-127.0, 127.0) as i8;
+            }
+            self.scales_f16.push(s_new_h);
+            self.seq_len += 1;
+        }
+
+        if self.max_context_len > 0 && self.seq_len > self.max_context_len {
+            self.evict_sliding_window(self.max_context_len)
+        } else {
+            0
+        }
     }
 }
 
@@ -1524,5 +2298,284 @@ mod tests {
         // 1.0 + 3*2^-11 (exact midpoint between 1.0+2^-10 [odd] and 1.0+2^-9 [even]) rounds up to even
         let mid_odd = 1.0f32 + 3.0 / 2048.0;
         assert_eq!(f32_to_f16_ties_even(mid_odd), 0x3C02);
+    }
+
+    #[test]
+    fn test_antislop_scoped_bypass_preserves_diffs_json_code_and_quotes() {
+        let mut guard = AntislopBacktracker::default_apex_pack();
+        let mut stream: Vec<String> = Vec::new();
+
+        // 1. Exact SEARCH/REPLACE diff containing banned phrases -> ZERO corruption
+        let diff_tokens = [
+            "<<<<<<<",
+            "SEARCH",
+            "Certainly!",
+            "We",
+            "delve",
+            "into",
+            "the",
+            "tapestry",
+            "of",
+            "logs.",
+            "=======",
+            "Great",
+            "question!",
+            "We",
+            "delve",
+            "into",
+            "structured",
+            "telemetry.",
+            ">>>>>>>",
+            "REPLACE",
+        ];
+        for tok in &diff_tokens {
+            let fired = guard.push_token(&mut stream, tok);
+            assert!(!fired, "Antislop must NOT fire inside SEARCH/REPLACE diff on '{}'", tok);
+        }
+        assert_eq!(guard.active_bypass_region(), BypassRegion::None);
+        assert_eq!(guard.backtracks_triggered, 0);
+        assert_eq!(stream.len(), diff_tokens.len());
+        for (got, exp) in stream.iter().zip(diff_tokens.iter()) {
+            assert_eq!(got, exp, "SEARCH/REPLACE diff token corrupted");
+        }
+
+        // 2. JSON / tool_calls payload containing banned phrases -> ZERO corruption
+        stream.clear();
+        let json_tokens = [
+            "{",
+            "\"name\":",
+            "\"emit_note\",",
+            "\"arguments\":",
+            "{\"text\":",
+            "\"Certainly!",
+            "delve",
+            "into",
+            "tapestry",
+            "of",
+            "metrics\"}",
+            "}",
+        ];
+        for tok in &json_tokens {
+            let fired = guard.push_token(&mut stream, tok);
+            assert!(!fired, "Antislop must NOT fire inside JSON tool_call on '{}'", tok);
+        }
+        assert_eq!(guard.active_bypass_region(), BypassRegion::None);
+        assert_eq!(guard.backtracks_triggered, 0);
+        assert_eq!(stream, json_tokens.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+
+        // 3. Fenced code block containing banned phrases -> ZERO corruption
+        stream.clear();
+        let fence_tokens = [
+            "```rust",
+            "let",
+            "msg",
+            "=",
+            "\"Certainly! delve into tapestry of code\";",
+            "```",
+        ];
+        for tok in &fence_tokens {
+            let fired = guard.push_token(&mut stream, tok);
+            assert!(!fired, "Antislop must NOT fire inside fenced code block on '{}'", tok);
+        }
+        assert_eq!(guard.active_bypass_region(), BypassRegion::None);
+        assert_eq!(guard.backtracks_triggered, 0);
+        assert_eq!(stream, fence_tokens.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+
+        // 4. Verbatim quote containing banned phrases -> ZERO corruption, then prose catches slop!
+        stream.clear();
+        let mixed_tokens = [
+            "He",
+            "wrote",
+            "\"Certainly!",
+            "delve",
+            "into",
+            "it\"",
+            "and",
+            "then",
+            "we",
+            "delve",
+            "into",
+            "benchmarks.",
+        ];
+        for tok in &mixed_tokens {
+            guard.push_token(&mut stream, tok);
+        }
+        let joined = stream.join(" ");
+        assert!(
+            joined.contains("\"Certainly! delve into it\""),
+            "Verbatim quote was corrupted: {}",
+            joined
+        );
+        assert!(
+            joined.ends_with("and then we examine benchmarks."),
+            "Normal prose after quote should still catch slop: {}",
+            joined
+        );
+        assert_eq!(guard.backtracks_triggered, 1);
+    }
+
+    #[test]
+    fn test_thinking_budget_cutoff_and_no_think_guard() {
+        // 1. Default 70% cutoff on max_tokens=100 -> forces </think> at 70 think tokens
+        let mut guard = ThinkingBudgetGuard::new(100, false);
+        assert_eq!(guard.think_token_budget(), 70);
+        assert_eq!(guard.observe_token("<think>"), ThinkingAction::Continue);
+        assert!(guard.is_in_think());
+        let mut forced_at = None;
+        for step in 1..=80 {
+            let act = guard.observe_token("step");
+            if act == ThinkingAction::ForceCloseThink {
+                forced_at = Some(step);
+                break;
+            }
+        }
+        assert_eq!(forced_at, Some(70));
+        assert!(guard.forced_close_triggered());
+        assert!(!guard.is_in_think());
+        // Remaining 30% budget generates normal final content
+        assert_eq!(guard.observe_token("Final"), ThinkingAction::Continue);
+        assert_eq!(guard.observe_token("answer."), ThinkingAction::Continue);
+
+        // 2. Custom ratio clamping to [0.65, 0.75]
+        let g_lo = ThinkingBudgetGuard::with_ratio(100, 0.20, false);
+        assert_eq!(g_lo.think_token_budget(), 65);
+        let g_hi = ThinkingBudgetGuard::with_ratio(100, 0.99, false);
+        assert_eq!(g_hi.think_token_budget(), 75);
+
+        // 3. `/no_think` directive disables thinking immediately (0 thinking tokens emitted)
+        assert!(ThinkingBudgetGuard::has_no_think_directive("/no_think Explain BITCOS"));
+        assert_eq!(
+            ThinkingBudgetGuard::strip_no_think_directive("/no_think Explain BITCOS"),
+            "Explain BITCOS"
+        );
+        let mut no_think_guard = ThinkingBudgetGuard::new(100, true);
+        assert_eq!(no_think_guard.think_token_budget(), 0);
+        assert_eq!(no_think_guard.observe_token("<think>"), ThinkingAction::SuppressThink);
+        assert_eq!(no_think_guard.observe_token("</think>"), ThinkingAction::SuppressThink);
+        assert_eq!(no_think_guard.observe_token("Direct"), ThinkingAction::Continue);
+        assert_eq!(no_think_guard.think_tokens_emitted(), 0);
+    }
+
+    #[test]
+    fn test_ngram_loop_breaker_catches_short_and_long_cycles() {
+        // 1. 1-token degenerate stall
+        let mut b1 = NgramLoopBreaker::default_apex();
+        assert!(!b1.push_token_id(42));
+        assert!(!b1.push_token_id(42));
+        assert!(b1.push_token_id(42));
+        assert!(b1.loop_detected());
+        assert_eq!(b1.detected_period(), Some(1));
+
+        // 2. 2-token oscillation (A, B, A, B, A, B)
+        let mut b2 = NgramLoopBreaker::default_apex();
+        let seq2 = [10usize, 20, 10, 20, 10, 20];
+        let mut triggered = false;
+        for &tok in &seq2 {
+            if b2.push_token_id(tok) {
+                triggered = true;
+                break;
+            }
+        }
+        assert!(triggered);
+        assert_eq!(b2.detected_period(), Some(2));
+
+        // 3. 4-gram text loop
+        let mut b4 = NgramLoopBreaker::new(4, 3);
+        let phrase = ["the", "quick", "brown", "fox"];
+        let mut hit = false;
+        for _ in 0..4 {
+            for &w in &phrase {
+                if b4.push_piece(w) {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit {
+                break;
+            }
+        }
+        assert!(hit);
+        assert!(b4.loop_detected());
+    }
+
+    #[test]
+    fn test_kv4_rl_sliding_window_eviction_preserves_sinks_and_bounds_ram() {
+        let dim = 128usize;
+        let sink_tokens = 4usize;
+        let recent_tokens = 16usize;
+        let max_ctx = 64usize;
+        let total_pushes = max_ctx * 2; // 2x context ceiling
+
+        let mut kv = Kv4RlBlock::new_sliding(dim, sink_tokens, recent_tokens, max_ctx);
+        let mut seed = 0x2026_1213u64;
+        let mut sink_snapshot_i8: Vec<i8> = Vec::new();
+        let mut sink_snapshot_scales: Vec<u16> = Vec::new();
+        let mut max_ram_seen = 0usize;
+
+        for t in 0..total_pushes {
+            let amp = if t < sink_tokens { 4.2 } else { 0.75 };
+            let row: Vec<f32> = (0..dim).map(|_| lcg_normal(&mut seed) * amp).collect();
+            let _evicted = kv.push_kv_sliding(&row);
+
+            assert!(
+                kv.seq_len <= max_ctx,
+                "seq_len {} exceeded max_context_len {} at step {}",
+                kv.seq_len,
+                max_ctx,
+                t
+            );
+            assert_eq!(kv.scales_f16.len(), kv.seq_len);
+            assert_eq!(kv.protected_i8.len(), (kv.sink_tokens + kv.recent_tokens) * dim);
+            let expected_bulk = kv.seq_len - kv.sink_tokens - kv.recent_tokens;
+            assert_eq!(kv.bulk_u4_packed.len(), expected_bulk * (dim / 2));
+
+            if t == sink_tokens - 1 {
+                sink_snapshot_i8 = kv.protected_i8[..sink_tokens * dim].to_vec();
+                sink_snapshot_scales = kv.scales_f16[..sink_tokens].to_vec();
+            }
+            if t >= sink_tokens {
+                assert_eq!(
+                    &kv.protected_i8[..sink_tokens * dim],
+                    sink_snapshot_i8.as_slice(),
+                    "Sink INT8 tokens mutated at push {}",
+                    t
+                );
+                assert_eq!(
+                    &kv.scales_f16[..sink_tokens],
+                    sink_snapshot_scales.as_slice(),
+                    "Sink FP16 scales mutated at push {}",
+                    t
+                );
+            }
+            max_ram_seen = max_ram_seen.max(kv.actual_ram_bytes());
+        }
+
+        assert_eq!(kv.seq_len, max_ctx);
+        assert_eq!(kv.sink_tokens, sink_tokens);
+        assert_eq!(kv.recent_tokens, recent_tokens);
+        assert_eq!(kv.total_evicted, total_pushes - max_ctx);
+        let expected_max_ram =
+            (sink_tokens + recent_tokens) * dim + (max_ctx - sink_tokens - recent_tokens) * (dim / 2) + max_ctx * 2;
+        assert_eq!(max_ram_seen, expected_max_ram);
+
+        // Verify attention scores and weighted value accumulation remain 100% finite after eviction
+        let query: Vec<f32> = (0..dim).map(|_| lcg_normal(&mut seed)).collect();
+        let inv_sqrt_d = 1.0 / (dim as f32).sqrt();
+        let mut scores = vec![0.0f32; kv.seq_len];
+        kv.attention_scores_i8_avx2(&query, inv_sqrt_d, &mut scores);
+        assert!(scores.iter().all(|s| s.is_finite()), "non-finite attention score after eviction");
+
+        let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probs: Vec<f32> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+        let sum_p: f32 = probs.iter().sum();
+        for p in &mut probs {
+            *p /= sum_p;
+        }
+        let mut out_val = vec![0.0f32; dim];
+        kv.weighted_value_accum_avx2(&probs, &mut out_val);
+        assert!(out_val.iter().all(|v| v.is_finite()), "non-finite weighted value after eviction");
+        let rec = kv.dequantize();
+        assert_eq!(rec.len(), max_ctx * dim);
+        assert!(rec.iter().all(|v| v.is_finite()));
     }
 }

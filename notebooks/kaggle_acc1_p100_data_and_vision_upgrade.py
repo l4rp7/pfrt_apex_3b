@@ -60,6 +60,7 @@ VIBECODER_TARGET_TRACES = int(os.environ.get("VIBECODER_TARGET_TRACES", "12500")
 VIBECODER_MIN_TRACES = 10000
 VIBECODER_MAX_TRACES = 15000
 VIBECODER_BUDGET_HOURS = float(os.environ.get("VIBECODER_BUDGET_HOURS", "0.65"))
+AGENT_IFEVAL_TARGET_TRACES = int(os.environ.get("AGENT_IFEVAL_TARGET_TRACES", "2500"))
 MAX_VISION_TILES = int(os.environ.get("MAX_VISION_TILES", "24000"))
 MAX_VISION_GIB = float(os.environ.get("MAX_VISION_GIB", "10.5"))
 VISION_PATCH_TOKENS = 576
@@ -117,6 +118,21 @@ def _load_vibecoder_curator() -> Any:
     import vibecoder_trace_curator as vtc  # type: ignore
 
     return vtc
+
+
+def _load_agent_ifeval_hygiene() -> Any:
+    """Import `agent_ifeval_hygiene` from repo `python/apex` regardless of launch directory."""
+    candidates = [
+        Path(__file__).resolve().parent.parent / "python" / "apex",
+        Path.cwd() / "python" / "apex",
+        Path("/kaggle/working/pfrt_apex_3b/python/apex"),
+    ]
+    for cand in candidates:
+        if cand.is_dir() and str(cand) not in sys.path:
+            sys.path.insert(0, str(cand))
+    import agent_ifeval_hygiene as aih  # type: ignore
+
+    return aih
 
 
 def assert_dataset_allowed(dataset_id: str, split: str) -> None:
@@ -288,6 +304,7 @@ def audit_acc1_p100_budgets(
     total_traces: int = 58000,
     judge_candidates: int = MAX_JUDGE_CANDIDATES,
     vibecoder_traces: int = VIBECODER_TARGET_TRACES,
+    agent_ifeval_traces: int = AGENT_IFEVAL_TARGET_TRACES,
 ) -> Dict[str, Any]:
     """Deterministic P100 VRAM (<14.5 GiB), Kaggle 20 GB output cap, and <=4.5h wall-time audit."""
     gib = float(1024 ** 3)
@@ -296,7 +313,9 @@ def audit_acc1_p100_budgets(
     traces_gz_gib = (total_traces * 720) / gib
     # Phase 4 Vibe-Coder traces (HTML/Three.js/Canvas/SVG/FastAPI gzipped ~2,200 B/trace)
     vibecoder_gz_gib = (vibecoder_traces * 2200) / gib
-    total_out_gib = vision_bin_gib + vision_idx_gib + traces_gz_gib + vibecoder_gz_gib
+    # Phase 4B Compact Agent/IFEval Hygiene traces (gzipped ~550 B/trace)
+    agent_ifeval_gz_gib = (agent_ifeval_traces * 550) / gib
+    total_out_gib = vision_bin_gib + vision_idx_gib + traces_gz_gib + vibecoder_gz_gib + agent_ifeval_gz_gib
 
     # Phase 1 P100 VRAM: SigLIP-Base FP16 (0.17) + bs=32 ViT acts (1.85) + CUDA (0.90) = 2.92 GiB
     p100_phase1_vram = 2.92
@@ -309,13 +328,16 @@ def audit_acc1_p100_budgets(
     est_text_h = (total_traces / 25000.0) * 0.35
     est_judge_h = (judge_candidates / 20000.0) * 0.45
     est_vibecoder_h = (vibecoder_traces / 12500.0) * 0.45
-    est_total_h = est_vision_h + est_text_h + est_judge_h + est_vibecoder_h
+    est_agent_ifeval_h = (agent_ifeval_traces / 2500.0) * 0.04
+    est_total_h = est_vision_h + est_text_h + est_judge_h + est_vibecoder_h + est_agent_ifeval_h
 
     return {
         "bytes_per_tile": BYTES_PER_TILE,
         "vision_bin_gib": round(vision_bin_gib, 3),
         "vibecoder_target_traces": int(vibecoder_traces),
         "vibecoder_gz_gib": round(vibecoder_gz_gib, 4),
+        "agent_ifeval_target_traces": int(agent_ifeval_traces),
+        "agent_ifeval_gz_gib": round(agent_ifeval_gz_gib, 5),
         "total_output_gib": round(total_out_gib, 3),
         "kaggle_20gb_cap_gib": 18.626,
         "disk_headroom_gib": round(18.626 - total_out_gib, 3),
@@ -414,6 +436,25 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
         "gzip_roundtrip_rows": vc_res.get("gzip_roundtrip_rows"),
     }
 
+    # 7. Verify Phase 4B Compact Agent/IFEval Hygiene 5-Slice Curator (`stage2_agent_ifeval_hygiene.jsonl.gz`)
+    aih = _load_agent_ifeval_hygiene()
+    aih_res = aih.run_self_test()
+    agent_ifeval_hygiene_ok = bool(
+        aih_res.get("passed", False)
+        and aih_res.get("hygiene_5slices_ok", False)
+        and aih_res.get("safe_shell_ok", False)
+        and aih_res.get("anti_slopsquat_ok", False)
+        and aih_res.get("curation_roundtrip_ok", False)
+    )
+    agent_ifeval_hygiene = {
+        "passed": agent_ifeval_hygiene_ok,
+        "output_file": "stage2_agent_ifeval_hygiene.jsonl.gz",
+        "target_traces": AGENT_IFEVAL_TARGET_TRACES,
+        "slices": list(aih.HYGIENE_SLICES),
+        "safe_shell_destructive_blocked": aih_res.get("safe_shell_destructive_blocked"),
+        "anti_slopsquat_bad_caught": aih_res.get("anti_slopsquat_bad_caught"),
+    }
+
     passed = bool(
         blocked_ok
         and allowed_ok
@@ -428,6 +469,7 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
         and budgets["fits_p100_vram"]
         and budgets["fits_acc1_time_budget"]
         and vibecoder_5slice["passed"]
+        and agent_ifeval_hygiene_ok
     )
     return {
         "mode": "dry_run",
@@ -441,6 +483,8 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
         "bash_verify_ok": bash_ok,
         "ood_abstain_ok": ood_ok,
         "vibecoder_5slice": vibecoder_5slice,
+        "agent_ifeval_hygiene_ok": agent_ifeval_hygiene_ok,
+        "agent_ifeval_hygiene": agent_ifeval_hygiene,
         "budgets": budgets,
         "elapsed_s": round(time.perf_counter() - t0, 4),
     }
@@ -1009,6 +1053,20 @@ def run_p100_upgrade(args: argparse.Namespace) -> None:
         flush=True,
     )
 
+    # Phase 4B: Compact Agent / IFEval Hygiene 5-Slice Companion Artifact (CPU-only, <1 MB)
+    aih = _load_agent_ifeval_hygiene()
+    aih_out_gz = OUT_DIR / "stage2_agent_ifeval_hygiene.jsonl.gz"
+    aih_stats = aih.curate_agent_ifeval_hygiene_dataset(
+        out_path=aih_out_gz,
+        target_total=AGENT_IFEVAL_TARGET_TRACES,
+        seed=2026,
+    )
+    print(
+        f"[Phase 4B Agent/IFEval Hygiene] Completed: {aih_stats['verified_written']:,} verified traces "
+        f"({aih_stats['size_mb']:.3f} MB) | slices={aih_stats['slice_counts']}",
+        flush=True,
+    )
+
     manifest = {
         "schema": "pfrt_apex_3b_acc1_p100_upgrade_v2",
         "zero_contamination_verified": True,
@@ -1042,6 +1100,14 @@ def run_p100_upgrade(args: argparse.Namespace) -> None:
             "decontamination_hashes": vc_stats["decontamination_hashes"],
             "decontamination_shingles_8": vc_stats["decontamination_shingles"],
             "mean_est_tokens": vc_stats["mean_est_tokens"],
+        },
+        "stage2_agent_ifeval_hygiene": {
+            "file": aih_out_gz.name,
+            "size_mb": aih_stats["size_mb"],
+            "target_total": aih_stats["target_total"],
+            "verified_written": aih_stats["verified_written"],
+            "slice_counts": aih_stats["slice_counts"],
+            "decontamination_hashes": aih_stats["decontamination_hashes"],
         },
         "total_elapsed_h": round(elapsed_h(), 3),
     }

@@ -24,11 +24,24 @@ pub const PFRT_V2_MAGIC: &[u8; 8] = b"PFRT\x02\x00\x00\x00";
 pub const PFRT_ALIGN: usize = 64;
 /// Fixed binary preamble length: 8-byte magic + 8-byte little-endian `u64` header length.
 pub const PFRT_V2_PREFIX_LEN: usize = 16;
+/// Hard safety cap on `.pfrt` v2 JSON header size (64 MiB) to prevent OOM DoS on malformed files.
+pub const PFRT_MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum supported tensor rank in `.pfrt` v2 descriptors.
+pub const PFRT_MAX_TENSOR_DIMS: usize = 8;
+/// Hard safety cap on parsed JSON AST nodes to bound parser memory/CPU on adversarial inputs.
+pub const PFRT_MAX_JSON_NODES: usize = 2_000_000;
 
-/// Round `n` up to the next multiple of 64 bytes (`rustc 1.63` compatible).
+/// Checked 64-byte alignment that returns `None` instead of overflowing/wrapping on huge values.
+#[inline]
+pub fn checked_align_up_64(n: usize) -> Option<usize> {
+    n.checked_add(PFRT_ALIGN - 1)
+        .map(|v| v & !(PFRT_ALIGN - 1))
+}
+
+/// Round `n` up to the next multiple of 64 bytes (`rustc 1.63` compatible, never panics).
 #[inline]
 pub fn align_up_64(n: usize) -> usize {
-    (n + (PFRT_ALIGN - 1)) & !(PFRT_ALIGN - 1)
+    n.saturating_add(PFRT_ALIGN - 1) & !(PFRT_ALIGN - 1)
 }
 
 /// Error type for `.pfrt` v2 I/O, binary validation, and JSON header parsing.
@@ -132,14 +145,18 @@ impl PfrtV2Dtype {
                 }
                 let rows = shape[0];
                 let cols = shape[1];
+                if rows == 0 {
+                    return Err(PfrtV2Error("BITCOS rows must be positive".to_string()));
+                }
                 if cols == 0 || cols % 128 != 0 {
                     return Err(PfrtV2Error(format!(
                         "BITCOS cols ({}) must be a positive multiple of 128",
                         cols
                     )));
                 }
-                let header_bytes = (rows + 1)
-                    .checked_mul(8)
+                let header_bytes = rows
+                    .checked_add(1)
+                    .and_then(|v| v.checked_mul(8))
                     .and_then(|v| v.checked_add(rows.checked_mul(4)?))
                     .ok_or_else(|| PfrtV2Error("BITCOS header size overflow".to_string()))?;
                 let blocks = rows
@@ -172,6 +189,9 @@ impl PfrtV2Dtype {
                 }
                 let rows = shape[0];
                 let cols = shape[1];
+                if rows == 0 {
+                    return Err(PfrtV2Error("I2_S rows must be positive".to_string()));
+                }
                 if cols == 0 || cols % 128 != 0 {
                     return Err(PfrtV2Error(format!(
                         "I2_S cols ({}) must be a positive multiple of 128",
@@ -190,10 +210,12 @@ impl PfrtV2Dtype {
                 Ok(())
             }
             PfrtV2Dtype::Bit1 => {
-                if shape.is_empty() {
-                    return Err(PfrtV2Error(
-                        "BIT1 requires at least 1D shape (..., dim)".to_string(),
-                    ));
+                if shape.is_empty() || shape.len() > PFRT_MAX_TENSOR_DIMS {
+                    return Err(PfrtV2Error(format!(
+                        "BIT1 requires 1..={}D shape, got {}D",
+                        PFRT_MAX_TENSOR_DIMS,
+                        shape.len()
+                    )));
                 }
                 let last = shape[shape.len() - 1];
                 if last == 0 || last % 8 != 0 {
@@ -204,6 +226,12 @@ impl PfrtV2Dtype {
                 }
                 let mut leading: usize = 1;
                 for &d in &shape[..shape.len() - 1] {
+                    if d == 0 {
+                        return Err(PfrtV2Error(format!(
+                            "BIT1 shape {:?} contains zero dimension",
+                            shape
+                        )));
+                    }
                     leading = leading
                         .checked_mul(d)
                         .ok_or_else(|| PfrtV2Error("BIT1 shape overflow".to_string()))?;
@@ -228,6 +256,9 @@ impl PfrtV2Dtype {
                 }
                 let rows = shape[0];
                 let cols = shape[1];
+                if rows == 0 {
+                    return Err(PfrtV2Error("Q4_G256 rows must be positive".to_string()));
+                }
                 let gs = self.effective_group_size(shape, group_size);
                 if gs == 0 || gs % 2 != 0 || cols == 0 || cols % gs != 0 {
                     return Err(PfrtV2Error(format!(
@@ -236,7 +267,9 @@ impl PfrtV2Dtype {
                     )));
                 }
                 let groups_per_row = cols / gs;
-                let group_bytes = 4 + gs / 2;
+                let group_bytes = (gs / 2)
+                    .checked_add(4)
+                    .ok_or_else(|| PfrtV2Error("Q4_G256 group_bytes overflow".to_string()))?;
                 let expected = rows
                     .checked_mul(groups_per_row)
                     .and_then(|v| v.checked_mul(group_bytes))
@@ -258,6 +291,9 @@ impl PfrtV2Dtype {
                 }
                 let rows = shape[0];
                 let cols = shape[1];
+                if rows == 0 {
+                    return Err(PfrtV2Error("Q6_G256 rows must be positive".to_string()));
+                }
                 let gs = self.effective_group_size(shape, group_size);
                 if gs == 0 || gs % 4 != 0 || cols == 0 || cols % gs != 0 {
                     return Err(PfrtV2Error(format!(
@@ -266,7 +302,10 @@ impl PfrtV2Dtype {
                     )));
                 }
                 let groups_per_row = cols / gs;
-                let group_bytes = 4 + (gs / 4) * 3;
+                let group_bytes = (gs / 4)
+                    .checked_mul(3)
+                    .and_then(|v| v.checked_add(4))
+                    .ok_or_else(|| PfrtV2Error("Q6_G256 group_bytes overflow".to_string()))?;
                 let expected = rows
                     .checked_mul(groups_per_row)
                     .and_then(|v| v.checked_mul(group_bytes))
@@ -280,8 +319,21 @@ impl PfrtV2Dtype {
                 Ok(())
             }
             PfrtV2Dtype::F32 => {
+                if shape.is_empty() || shape.len() > PFRT_MAX_TENSOR_DIMS {
+                    return Err(PfrtV2Error(format!(
+                        "F32 requires 1..={}D shape, got {}D",
+                        PFRT_MAX_TENSOR_DIMS,
+                        shape.len()
+                    )));
+                }
                 let mut numel: usize = 1;
                 for &d in shape {
+                    if d == 0 {
+                        return Err(PfrtV2Error(format!(
+                            "F32 shape {:?} contains zero dimension",
+                            shape
+                        )));
+                    }
                     numel = numel
                         .checked_mul(d)
                         .ok_or_else(|| PfrtV2Error("F32 numel overflow".to_string()))?;
@@ -479,40 +531,92 @@ impl ApexConfig {
 
         let vocab_size = req_usize(obj, "vocab_size")?;
         let hidden_size = req_usize(obj, "hidden_size")?;
+        let intermediate_size = req_usize(obj, "intermediate_size")?;
+        let num_hidden_layers = req_usize(obj, "num_hidden_layers")?;
         let num_attention_heads = req_usize(obj, "num_attention_heads")?;
-        let head_dim = opt_usize(obj, "head_dim")?
-            .unwrap_or_else(|| if num_attention_heads > 0 { hidden_size / num_attention_heads } else { 128 });
+        let num_key_value_heads = req_usize(obj, "num_key_value_heads")?;
+        if hidden_size == 0
+            || intermediate_size == 0
+            || num_hidden_layers == 0
+            || num_attention_heads == 0
+            || num_key_value_heads == 0
+            || vocab_size == 0
+        {
+            return Err(PfrtV2Error(
+                "config core dimensions (hidden_size, intermediate_size, num_hidden_layers, num_attention_heads, num_key_value_heads, vocab_size) must be positive".to_string(),
+            ));
+        }
+        let head_dim = opt_usize(obj, "head_dim")?.unwrap_or_else(|| hidden_size / num_attention_heads);
+        if head_dim == 0 {
+            return Err(PfrtV2Error("config head_dim must be positive".to_string()));
+        }
+        if num_attention_heads.checked_mul(head_dim).is_none() {
+            return Err(PfrtV2Error(
+                "config q_dim (num_attention_heads * head_dim) overflows usize".to_string(),
+            ));
+        }
+        if num_key_value_heads.checked_mul(head_dim).is_none() {
+            return Err(PfrtV2Error(
+                "config kv_dim (num_key_value_heads * head_dim) overflows usize".to_string(),
+            ));
+        }
+        let hot_vocab_size =
+            opt_usize(obj, "hot_vocab_size")?.unwrap_or_else(|| 16384.min(vocab_size));
+        if hot_vocab_size > vocab_size {
+            return Err(PfrtV2Error(format!(
+                "config hot_vocab_size ({}) exceeds vocab_size ({})",
+                hot_vocab_size, vocab_size
+            )));
+        }
+        let rope_theta = opt_f64(obj, "rope_theta")?.unwrap_or(120_000_000.0);
+        if !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(PfrtV2Error(format!(
+                "config rope_theta must be finite and positive, got {}",
+                rope_theta
+            )));
+        }
+        let ft_lmh_entropy_threshold = opt_f32(obj, "ft_lmh_entropy_threshold")?.unwrap_or(0.65);
+        let dtr_salient_fraction = opt_f32(obj, "dtr_salient_fraction")?.unwrap_or(0.01);
+        let infiloop_anchor_beta = opt_f32(obj, "infiloop_anchor_beta")?.unwrap_or(0.08);
+        if !ft_lmh_entropy_threshold.is_finite()
+            || !dtr_salient_fraction.is_finite()
+            || !infiloop_anchor_beta.is_finite()
+        {
+            return Err(PfrtV2Error(
+                "config floating-point hyperparameters must be finite".to_string(),
+            ));
+        }
 
         Ok(Self {
             arch: opt_string(obj, "arch")?.unwrap_or_else(|| "pfrt_apex_v2".to_string()),
             base_model_id: opt_string(obj, "base_model_id")?
                 .unwrap_or_else(|| "Nanbeige/Nanbeige4.3-3B".to_string()),
             hidden_size,
-            intermediate_size: req_usize(obj, "intermediate_size")?,
-            num_hidden_layers: req_usize(obj, "num_hidden_layers")?,
+            intermediate_size,
+            num_hidden_layers,
             num_attention_heads,
-            num_key_value_heads: req_usize(obj, "num_key_value_heads")?,
+            num_key_value_heads,
             head_dim,
             vocab_size,
-            hot_vocab_size: opt_usize(obj, "hot_vocab_size")?.unwrap_or_else(|| 16384.min(vocab_size)),
+            hot_vocab_size,
             max_position_embeddings: opt_usize(obj, "max_position_embeddings")?.unwrap_or(524288),
-            rope_theta: opt_f64(obj, "rope_theta")?.unwrap_or(120_000_000.0),
+            rope_theta,
             num_loops_base: opt_usize(obj, "num_loops_base")?.unwrap_or(2),
             max_loops: opt_usize(obj, "max_loops")?.unwrap_or(16),
             arloop_window: opt_usize(obj, "arloop_window")?.unwrap_or(4),
             sccbb_n_atoms: opt_usize(obj, "sccbb_n_atoms")?.unwrap_or(20),
             atlas_dim: opt_usize(obj, "atlas_dim")?.unwrap_or(512),
             boundary_guard_int4: opt_bool(obj, "boundary_guard_int4")?.unwrap_or(false),
-            ft_lmh_entropy_threshold: opt_f32(obj, "ft_lmh_entropy_threshold")?.unwrap_or(0.65),
+            ft_lmh_entropy_threshold,
             residual_kv_bits: opt_usize(obj, "residual_kv_bits")?.unwrap_or(2),
             tie_word_embeddings: opt_bool(obj, "tie_word_embeddings")?.unwrap_or(false),
             enable_dtr_1pct: opt_bool(obj, "enable_dtr_1pct")?.unwrap_or(true),
-            dtr_salient_fraction: opt_f32(obj, "dtr_salient_fraction")?.unwrap_or(0.01),
+            dtr_salient_fraction,
             enable_xhc_flash: opt_bool(obj, "enable_xhc_flash")?.unwrap_or(true),
             xhc_n_streams: opt_usize(obj, "xhc_n_streams")?.unwrap_or(16),
             xhc_k_active: opt_usize(obj, "xhc_k_active")?.unwrap_or(4),
             enable_infiloop_anchor: opt_bool(obj, "enable_infiloop_anchor")?.unwrap_or(true),
-            infiloop_anchor_beta: opt_f32(obj, "infiloop_anchor_beta")?.unwrap_or(0.08),
+            infiloop_anchor_beta,
             enable_l_prm: opt_bool(obj, "enable_l_prm")?.unwrap_or(true),
             l_prm_hidden: opt_usize(obj, "l_prm_hidden")?.unwrap_or(160),
         })
@@ -576,6 +680,9 @@ impl TensorDescV2 {
             .as_object()
             .ok_or_else(|| PfrtV2Error("tensor descriptor must be a JSON object".to_string()))?;
         let name = req_string(obj, "name")?;
+        if name.is_empty() {
+            return Err(PfrtV2Error("tensor 'name' must be non-empty".to_string()));
+        }
         let dtype_str = req_string(obj, "dtype")?;
         let dtype = PfrtV2Dtype::parse(&dtype_str)?;
 
@@ -584,6 +691,14 @@ impl TensorDescV2 {
         let shape_arr = shape_val
             .as_array()
             .ok_or_else(|| PfrtV2Error(format!("tensor '{}' 'shape' must be an array", name)))?;
+        if shape_arr.len() > PFRT_MAX_TENSOR_DIMS {
+            return Err(PfrtV2Error(format!(
+                "tensor '{}' shape rank {} exceeds max supported rank {}",
+                name,
+                shape_arr.len(),
+                PFRT_MAX_TENSOR_DIMS
+            )));
+        }
         let mut shape = Vec::with_capacity(shape_arr.len());
         for elem in shape_arr {
             let d = elem.as_usize().ok_or_else(|| {
@@ -679,14 +794,34 @@ impl PfrtV2File {
         ]);
         let header_len = usize::try_from(header_len_u64)
             .map_err(|_| PfrtV2Error("header JSON length overflows usize".to_string()))?;
+        if header_len == 0 {
+            return Err(PfrtV2Error("header JSON length must be positive".to_string()));
+        }
+        if header_len > PFRT_MAX_HEADER_BYTES {
+            return Err(PfrtV2Error(format!(
+                "header JSON length {} exceeds safety cap {} bytes",
+                header_len, PFRT_MAX_HEADER_BYTES
+            )));
+        }
+        let header_end = PFRT_V2_PREFIX_LEN
+            .checked_add(header_len)
+            .ok_or_else(|| PfrtV2Error("header length overflow".to_string()))?;
+        let payload_start = checked_align_up_64(header_end)
+            .ok_or_else(|| PfrtV2Error("payload_start alignment overflow".to_string()))?;
+        let file_len = file.metadata()?.len();
+        if (payload_start as u64) > file_len {
+            return Err(PfrtV2Error(format!(
+                "truncated .pfrt v2 file: header+padding requires {} bytes, file has {}",
+                payload_start, file_len
+            )));
+        }
 
         let mut header_buf = vec![0u8; header_len];
         file.read_exact(&mut header_buf)?;
         let raw_json = String::from_utf8(header_buf)
             .map_err(|e| PfrtV2Error(format!("header JSON is not valid UTF-8: {}", e)))?;
 
-        let payload_start = align_up_64(PFRT_V2_PREFIX_LEN + header_len);
-        let pad_len = payload_start - (PFRT_V2_PREFIX_LEN + header_len);
+        let pad_len = payload_start - header_end;
         if pad_len > 0 {
             let mut pad_buf = vec![0u8; pad_len];
             file.read_exact(&mut pad_buf)?;
@@ -718,10 +853,20 @@ impl PfrtV2File {
         ]);
         let header_len = usize::try_from(header_len_u64)
             .map_err(|_| PfrtV2Error("header JSON length overflows usize".to_string()))?;
+        if header_len == 0 {
+            return Err(PfrtV2Error("header JSON length must be positive".to_string()));
+        }
+        if header_len > PFRT_MAX_HEADER_BYTES {
+            return Err(PfrtV2Error(format!(
+                "header JSON length {} exceeds safety cap {} bytes",
+                header_len, PFRT_MAX_HEADER_BYTES
+            )));
+        }
         let header_end = PFRT_V2_PREFIX_LEN
             .checked_add(header_len)
             .ok_or_else(|| PfrtV2Error("header length overflow".to_string()))?;
-        let payload_start = align_up_64(header_end);
+        let payload_start = checked_align_up_64(header_end)
+            .ok_or_else(|| PfrtV2Error("payload_start alignment overflow".to_string()))?;
 
         if payload_start > bytes.len() {
             return Err(PfrtV2Error(format!(
@@ -754,6 +899,9 @@ impl PfrtV2File {
                     payload.len()
                 )));
             }
+            if desc.dtype == PfrtV2Dtype::Bitcos {
+                validate_bitcos_payload(&desc.name, &desc.shape, &payload[desc.offset..end])?;
+            }
             if index.insert(desc.name.clone(), i).is_some() {
                 return Err(PfrtV2Error(format!(
                     "duplicate tensor name '{}' in .pfrt v2 header",
@@ -784,12 +932,13 @@ impl PfrtV2File {
         }
         if require_per_tensor {
             for t in &self.tensors {
-                if t.offset % PFRT_ALIGN != 0 || (self.payload_start + t.offset) % PFRT_ALIGN != 0 {
+                let abs_off = self.payload_start.checked_add(t.offset).ok_or_else(|| {
+                    PfrtV2Error(format!("tensor '{}' absolute offset overflow", t.name))
+                })?;
+                if t.offset % PFRT_ALIGN != 0 || abs_off % PFRT_ALIGN != 0 {
                     return Err(PfrtV2Error(format!(
                         "tensor '{}' offset {} (abs {}) is not 64-byte aligned",
-                        t.name,
-                        t.offset,
-                        self.payload_start + t.offset
+                        t.name, t.offset, abs_off
                     )));
                 }
             }
@@ -807,18 +956,34 @@ impl PfrtV2File {
         self.tensors.iter().map(|t| t.name.as_str()).collect()
     }
 
+    fn slice_for_desc(&self, desc: &TensorDescV2) -> Result<&[u8], PfrtV2Error> {
+        let end = desc
+            .offset
+            .checked_add(desc.nbytes)
+            .ok_or_else(|| PfrtV2Error(format!("tensor '{}' offset overflow", desc.name)))?;
+        self.payload.get(desc.offset..end).ok_or_else(|| {
+            PfrtV2Error(format!(
+                "tensor '{}' range [{}..{}] out of payload bounds {}",
+                desc.name,
+                desc.offset,
+                end,
+                self.payload.len()
+            ))
+        })
+    }
+
     /// Borrow raw payload bytes for `name`.
     pub fn get_raw_bytes(&self, name: &str) -> Result<&[u8], PfrtV2Error> {
         let desc = self
             .get_desc(name)
             .ok_or_else(|| PfrtV2Error(format!("tensor '{}' not found", name)))?;
-        Ok(&self.payload[desc.offset..desc.offset + desc.nbytes])
+        self.slice_for_desc(desc)
     }
 
     /// Decode an `"F32"` tensor into a `Vec<f32>` (little-endian).
     pub fn get_f32(&self, name: &str) -> Result<Vec<f32>, PfrtV2Error> {
         let desc = self.require_dtype(name, PfrtV2Dtype::F32)?;
-        let raw = &self.payload[desc.offset..desc.offset + desc.nbytes];
+        let raw = self.slice_for_desc(desc)?;
         let mut out = Vec::with_capacity(raw.len() / 4);
         for chunk in raw.chunks_exact(4) {
             out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -829,14 +994,14 @@ impl PfrtV2File {
     /// Extract raw parts `(packed_bytes, rows, cols)` of a `"BITCOS"` tensor for `PackedBitcos::from_raw_bytes`.
     pub fn get_bitcos_parts(&self, name: &str) -> Result<(Vec<u8>, usize, usize), PfrtV2Error> {
         let desc = self.require_dtype(name, PfrtV2Dtype::Bitcos)?;
-        let raw = self.payload[desc.offset..desc.offset + desc.nbytes].to_vec();
+        let raw = self.slice_for_desc(desc)?.to_vec();
         Ok((raw, desc.shape[0], desc.shape[1]))
     }
 
     /// Extract raw parts `(packed_bytes, rows, cols, scale)` of an `"I2_S"` tensor for `PackedI2S::from_raw_bytes`.
     pub fn get_i2s_parts(&self, name: &str) -> Result<(Vec<u8>, usize, usize, f32), PfrtV2Error> {
         let desc = self.require_dtype(name, PfrtV2Dtype::I2S)?;
-        let raw = self.payload[desc.offset..desc.offset + desc.nbytes].to_vec();
+        let raw = self.slice_for_desc(desc)?.to_vec();
         Ok((raw, desc.shape[0], desc.shape[1], desc.scale))
     }
 
@@ -848,7 +1013,7 @@ impl PfrtV2File {
         } else {
             (1, desc.shape[0])
         };
-        let raw = self.payload[desc.offset..desc.offset + desc.nbytes].to_vec();
+        let raw = self.slice_for_desc(desc)?.to_vec();
         Ok((raw, n_atoms, dim))
     }
 
@@ -858,7 +1023,7 @@ impl PfrtV2File {
         name: &str,
     ) -> Result<(Vec<u8>, usize, usize, usize), PfrtV2Error> {
         let desc = self.require_dtype(name, PfrtV2Dtype::Q4G256)?;
-        let raw = self.payload[desc.offset..desc.offset + desc.nbytes].to_vec();
+        let raw = self.slice_for_desc(desc)?.to_vec();
         Ok((raw, desc.shape[0], desc.shape[1], desc.group_size))
     }
 
@@ -868,7 +1033,7 @@ impl PfrtV2File {
         name: &str,
     ) -> Result<(Vec<u8>, usize, usize, usize), PfrtV2Error> {
         let desc = self.require_dtype(name, PfrtV2Dtype::Q6G256)?;
-        let raw = self.payload[desc.offset..desc.offset + desc.nbytes].to_vec();
+        let raw = self.slice_for_desc(desc)?.to_vec();
         Ok((raw, desc.shape[0], desc.shape[1], desc.group_size))
     }
 
@@ -1119,7 +1284,8 @@ impl PfrtV2Writer {
         let mut descs = Vec::with_capacity(self.entries.len());
         let mut cursor = 0usize;
         for entry in &self.entries {
-            let offset = align_up_64(cursor);
+            let offset = checked_align_up_64(cursor)
+                .ok_or_else(|| PfrtV2Error("tensor offset alignment overflow".to_string()))?;
             let nbytes = entry.data.len();
             descs.push(TensorDescV2 {
                 name: entry.name.clone(),
@@ -1135,7 +1301,8 @@ impl PfrtV2Writer {
                 .checked_add(nbytes)
                 .ok_or_else(|| PfrtV2Error("payload size overflow".to_string()))?;
         }
-        let payload_total = align_up_64(cursor);
+        let payload_total = checked_align_up_64(cursor)
+            .ok_or_else(|| PfrtV2Error("payload_total alignment overflow".to_string()))?;
 
         let mut header_json = String::new();
         header_json.push_str("{\"format_version\":2,\"arch\":\"");
@@ -1153,7 +1320,11 @@ impl PfrtV2Writer {
 
         let header_bytes = header_json.as_bytes();
         let header_len_u64 = header_bytes.len() as u64;
-        let payload_start = align_up_64(PFRT_V2_PREFIX_LEN + header_bytes.len());
+        let header_end = PFRT_V2_PREFIX_LEN
+            .checked_add(header_bytes.len())
+            .ok_or_else(|| PfrtV2Error("header_end overflow".to_string()))?;
+        let payload_start = checked_align_up_64(header_end)
+            .ok_or_else(|| PfrtV2Error("payload_start alignment overflow".to_string()))?;
         let total_size = payload_start
             .checked_add(payload_total)
             .ok_or_else(|| PfrtV2Error("file size overflow".to_string()))?;
@@ -1192,6 +1363,100 @@ fn verify_zero_padding(pad: &[u8]) -> Result<(), PfrtV2Error> {
             return Err(PfrtV2Error(format!(
                 "non-zero padding byte 0x{:02x} at padding offset {}",
                 b, i
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate internal `BITCOS` row-offset table monotonicity, row byte span bounds,
+/// and finite per-row scales so malformed payloads never trigger OOB reads in SIMD kernels.
+fn validate_bitcos_payload(
+    name: &str,
+    shape: &[usize],
+    raw: &[u8],
+) -> Result<(), PfrtV2Error> {
+    if shape.len() != 2 {
+        return Err(PfrtV2Error(format!(
+            "BITCOS tensor '{}' must be 2D, got {:?}",
+            name, shape
+        )));
+    }
+    let rows = shape[0];
+    let cols = shape[1];
+    let blocks_per_row = cols / 128;
+    let offsets_bytes = rows
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(8))
+        .ok_or_else(|| PfrtV2Error(format!("BITCOS '{}' row_offsets overflow", name)))?;
+    let scales_bytes = rows
+        .checked_mul(4)
+        .ok_or_else(|| PfrtV2Error(format!("BITCOS '{}' row_scales overflow", name)))?;
+    let stream_start = offsets_bytes
+        .checked_add(scales_bytes)
+        .ok_or_else(|| PfrtV2Error(format!("BITCOS '{}' stream_start overflow", name)))?;
+    if stream_start > raw.len() {
+        return Err(PfrtV2Error(format!(
+            "BITCOS '{}' truncated before row stream ({} > {})",
+            name,
+            stream_start,
+            raw.len()
+        )));
+    }
+    let stream_len = (raw.len() - stream_start) as u64;
+    let min_row_bytes = (blocks_per_row as u64)
+        .checked_mul(16)
+        .ok_or_else(|| PfrtV2Error(format!("BITCOS '{}' min_row_bytes overflow", name)))?;
+    let max_row_bytes = (blocks_per_row as u64)
+        .checked_mul(32)
+        .ok_or_else(|| PfrtV2Error(format!("BITCOS '{}' max_row_bytes overflow", name)))?;
+
+    let mut prev_off = u64::from_le_bytes([
+        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+    ]);
+    if prev_off != 0 {
+        return Err(PfrtV2Error(format!(
+            "BITCOS '{}' row_offsets[0] must be 0, got {}",
+            name, prev_off
+        )));
+    }
+    for r in 0..rows {
+        let p = (r + 1) * 8;
+        let next_off = u64::from_le_bytes([
+            raw[p],
+            raw[p + 1],
+            raw[p + 2],
+            raw[p + 3],
+            raw[p + 4],
+            raw[p + 5],
+            raw[p + 6],
+            raw[p + 7],
+        ]);
+        if next_off < prev_off || next_off > stream_len {
+            return Err(PfrtV2Error(format!(
+                "BITCOS '{}' invalid row_offsets[{}]={} (prev={}, stream_len={})",
+                name,
+                r + 1,
+                next_off,
+                prev_off,
+                stream_len
+            )));
+        }
+        let span = next_off - prev_off;
+        if span < min_row_bytes || span > max_row_bytes {
+            return Err(PfrtV2Error(format!(
+                "BITCOS '{}' row {} byte span {} outside [{}..={}]",
+                name, r, span, min_row_bytes, max_row_bytes
+            )));
+        }
+        prev_off = next_off;
+
+        let sp = offsets_bytes + r * 4;
+        let sc = f32::from_le_bytes([raw[sp], raw[sp + 1], raw[sp + 2], raw[sp + 3]]);
+        if !sc.is_finite() {
+            return Err(PfrtV2Error(format!(
+                "BITCOS '{}' row {} scale is non-finite",
+                name, r
             )));
         }
     }
@@ -1358,9 +1623,14 @@ pub mod mini_json {
 
         pub fn as_usize(&self) -> Option<usize> {
             match *self {
-                JsonValue::Int(v) if v >= 0 => Some(v as usize),
-                JsonValue::Float(v) if v >= 0.0 && v.is_finite() && v.fract() == 0.0 => {
-                    Some(v as usize)
+                JsonValue::Int(v) if v >= 0 => usize::try_from(v).ok(),
+                JsonValue::Float(v)
+                    if v >= 0.0
+                        && v.is_finite()
+                        && v.fract() == 0.0
+                        && v < 9_007_199_254_740_992.0 =>
+                {
+                    usize::try_from(v as u64).ok()
                 }
                 _ => None,
             }
@@ -1368,8 +1638,22 @@ pub mod mini_json {
 
         pub fn as_f32(&self) -> Option<f32> {
             match *self {
-                JsonValue::Int(v) => Some(v as f32),
-                JsonValue::Float(v) if v.is_finite() => Some(v as f32),
+                JsonValue::Int(v) => {
+                    let f = v as f32;
+                    if f.is_finite() {
+                        Some(f)
+                    } else {
+                        None
+                    }
+                }
+                JsonValue::Float(v) if v.is_finite() => {
+                    let f = v as f32;
+                    if f.is_finite() {
+                        Some(f)
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             }
         }
@@ -1443,6 +1727,7 @@ pub mod mini_json {
         let mut p = Parser {
             bytes: input.as_bytes(),
             pos: 0,
+            nodes: 0,
         };
         p.skip_ws();
         let val = p.parse_value(0)?;
@@ -1456,6 +1741,7 @@ pub mod mini_json {
     struct Parser<'a> {
         bytes: &'a [u8],
         pos: usize,
+        nodes: usize,
     }
 
     impl<'a> Parser<'a> {
@@ -1482,6 +1768,10 @@ pub mod mini_json {
         fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
             if depth > 64 {
                 return Err("JSON nesting depth exceeded".to_string());
+            }
+            self.nodes += 1;
+            if self.nodes > super::PFRT_MAX_JSON_NODES {
+                return Err("JSON node count limit exceeded".to_string());
             }
             self.skip_ws();
             let b = self
@@ -1620,11 +1910,25 @@ pub mod mini_json {
                             b
                         ));
                     }
+                    b if b < 0x80 => {
+                        out.push(b as char);
+                    }
                     _ => {
                         let start = self.pos - 1;
-                        let s = std::str::from_utf8(&self.bytes[start..])
-                            .map_err(|e| format!("invalid UTF-8 in string: {}", e))?;
-                        let ch = s
+                        let end = (start + 4).min(self.bytes.len());
+                        let window = &self.bytes[start..end];
+                        let valid_slice = match std::str::from_utf8(window) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let valid_len = e.valid_up_to();
+                                if valid_len == 0 {
+                                    return Err(format!("invalid UTF-8 in string: {}", e));
+                                }
+                                std::str::from_utf8(&window[..valid_len])
+                                    .map_err(|err| format!("invalid UTF-8 in string: {}", err))?
+                            }
+                        };
+                        let ch = valid_slice
                             .chars()
                             .next()
                             .ok_or_else(|| "unexpected EOF in UTF-8 char".to_string())?;

@@ -4658,6 +4658,1200 @@ impl MicrofitShardCache {
 }
 
 // ============================================================================
+// 9C. Q-008 Track 2: Optional Tiered Atlas Boot Modes, Strictly Scoped
+//     Closed-Book-Only Abstention & Hard User-Context-Over-Atlas Precedence
+// ============================================================================
+
+/// Startup tier for optional `.tfat-v2` Fact Atlas mounting.
+///
+/// Matches Python `fact_atlas_omniscience.py::AtlasTierMode` bit-for-bit:
+/// - `CoreOnly`: `~1.36 GB` neural core only (graceful no-Atlas startup, `0 MB` Atlas).
+/// - `Lite18MB`: compact `~18 MB` high-frequency STEM/code/reference pack with scaled Hamming gate.
+/// - `FullMultiMillion`: `5.5M–10M+` Wikipedia/STEM `.tfat-v2` shards with calibrated gate `48`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtlasTierMode {
+    CoreOnly,
+    Lite18MB,
+    FullMultiMillion,
+}
+
+impl AtlasTierMode {
+    #[inline]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AtlasTierMode::CoreOnly => "core_only",
+            AtlasTierMode::Lite18MB => "lite_18mb",
+            AtlasTierMode::FullMultiMillion => "full_5m_10m",
+        }
+    }
+
+    /// Approximate disk/mmap footprint of the Atlas pack in MB (`0` for `CoreOnly`).
+    #[inline]
+    pub fn approx_atlas_mb(&self) -> f32 {
+        match self {
+            AtlasTierMode::CoreOnly => 0.0,
+            AtlasTierMode::Lite18MB => 18.0,
+            AtlasTierMode::FullMultiMillion => 1800.0,
+        }
+    }
+
+    /// Approximate combined neural core (`~1.36 GB`) + Atlas footprint in GB.
+    #[inline]
+    pub fn approx_total_footprint_gb(&self) -> f32 {
+        1.36 + (self.approx_atlas_mb() / 1024.0)
+    }
+
+    /// Reference slot scale used to calibrate the Stage-1 Hamming threshold for this tier.
+    #[inline]
+    pub fn default_reference_slots(&self) -> u64 {
+        match self {
+            AtlasTierMode::CoreOnly => 0,
+            AtlasTierMode::Lite18MB => 250_000,
+            AtlasTierMode::FullMultiMillion => 5_708_392,
+        }
+    }
+
+    /// Default calibrated Stage-1 `max_hamming` for this tier (`0` for `CoreOnly`,
+    /// `55` for `Lite18MB`, `48` for `FullMultiMillion`).
+    #[inline]
+    pub fn default_stage1_max_hamming(&self) -> u32 {
+        match self {
+            AtlasTierMode::CoreOnly => 0,
+            AtlasTierMode::Lite18MB => recommended_max_hamming_v26(250_000, true),
+            AtlasTierMode::FullMultiMillion => recommended_max_hamming_v26(5_708_392, true),
+        }
+    }
+
+    /// Build a tier-calibrated `HybridGateConfigV26` matching `fact_atlas_omniscience.py`.
+    pub fn calibrated_gate_config(
+        &self,
+        actual_slots: Option<u64>,
+        allow_parametric: bool,
+    ) -> HybridGateConfigV26 {
+        match self {
+            AtlasTierMode::CoreOnly => {
+                let mut cfg = HybridGateConfigV26::default();
+                cfg.stage1_max_hamming = 0;
+                cfg.stage1_rescue_max_hamming = 0;
+                cfg.atlas_total_slots = 0;
+                cfg.allow_parametric = true;
+                cfg
+            }
+            AtlasTierMode::Lite18MB => {
+                let slots = actual_slots
+                    .unwrap_or(self.default_reference_slots())
+                    .clamp(50_000, 600_000);
+                let mut cfg = HybridGateConfigV26::for_atlas_scale(slots, allow_parametric);
+                cfg.stage1_rescue_max_hamming = (cfg.stage1_max_hamming + 18).min(74);
+                cfg
+            }
+            AtlasTierMode::FullMultiMillion => {
+                let slots = actual_slots
+                    .unwrap_or(self.default_reference_slots())
+                    .max(5_708_392);
+                HybridGateConfigV26::for_atlas_scale(slots, allow_parametric)
+            }
+        }
+    }
+}
+
+/// Optional `.tfat-v2` Fact Atlas handle supporting graceful `CoreOnly` no-Atlas boot,
+/// `Lite18MB`, and `FullMultiMillion` tiers with zero errors or panics in `CoreOnly` mode.
+#[derive(Debug)]
+pub struct OptionalAtlasHandle {
+    mode: AtlasTierMode,
+    static_tier: Option<StaticAtlasTier>,
+    gate_config: HybridGateConfigV26,
+    default_val_dim: usize,
+}
+
+impl OptionalAtlasHandle {
+    /// Construct a neutral `CoreOnly` (`~1.36 GB` neural core only) handle with no Atlas shards.
+    pub fn none() -> Self {
+        Self::none_with_val_dim(128)
+    }
+
+    /// Construct a neutral `CoreOnly` handle with an explicit `val_dim` for pass-through vectors.
+    pub fn none_with_val_dim(val_dim: usize) -> Self {
+        Self {
+            mode: AtlasTierMode::CoreOnly,
+            static_tier: None,
+            gate_config: AtlasTierMode::CoreOnly.calibrated_gate_config(None, true),
+            default_val_dim: val_dim.max(1),
+        }
+    }
+
+    /// Open an optional `.tfat-v2` Atlas directory for `mode`.
+    ///
+    /// - When `dir` is `None`, cleanly degrades to `AtlasTierMode::CoreOnly` (`Ok(Self::none())`).
+    /// - When `mode == AtlasTierMode::CoreOnly`, always boots cleanly without touching disk.
+    /// - When `dir` is `Some(path)` for `Lite18MB` or `FullMultiMillion`, explicitly returns an
+    ///   `io::Error` if `path` does not exist or fails shard validation.
+    pub fn open_optional(dir: Option<&str>, mode: AtlasTierMode) -> io::Result<Self> {
+        let dir_str = match dir {
+            Some(p) => p,
+            None => return Ok(Self::none()),
+        };
+        if mode == AtlasTierMode::CoreOnly {
+            return Ok(Self::none());
+        }
+        Self::open_required(dir_str, mode)
+    }
+
+    /// Strictly open a required `.tfat-v2` directory for `Lite18MB` or `FullMultiMillion`.
+    /// Explicitly returns `io::ErrorKind::NotFound` if `dir` does not exist.
+    pub fn open_required<P: AsRef<Path>>(dir: P, mode: AtlasTierMode) -> io::Result<Self> {
+        if mode == AtlasTierMode::CoreOnly {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "open_required cannot be called with AtlasTierMode::CoreOnly; use OptionalAtlasHandle::none()",
+            ));
+        }
+        let dir_ref = dir.as_ref();
+        if !dir_ref.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "requested {:?} .tfat-v2 atlas directory does not exist: {:?}",
+                    mode, dir_ref
+                ),
+            ));
+        }
+        let tier = StaticAtlasTier::open_dir(dir_ref)?;
+        let val_dim = tier.val_dim().max(1);
+        let gate_config = mode.calibrated_gate_config(Some(tier.total_slots()), true);
+        Ok(Self {
+            mode,
+            static_tier: Some(tier),
+            gate_config,
+            default_val_dim: val_dim,
+        })
+    }
+
+    #[inline]
+    pub fn mode(&self) -> AtlasTierMode {
+        self.mode
+    }
+
+    #[inline]
+    pub fn is_attached(&self) -> bool {
+        self.static_tier.is_some()
+    }
+
+    #[inline]
+    pub fn static_tier(&self) -> Option<&StaticAtlasTier> {
+        self.static_tier.as_ref()
+    }
+
+    #[inline]
+    pub fn gate_config(&self) -> &HybridGateConfigV26 {
+        &self.gate_config
+    }
+
+    #[inline]
+    pub fn total_slots(&self) -> u64 {
+        match self.static_tier {
+            Some(ref t) => t.total_slots(),
+            None => 0,
+        }
+    }
+
+    /// Return a `TaH2`-ready `AtlasQueryResult`. In `CoreOnly` mode, returns a clean neutral
+    /// pass-through (`zero` vector, `min_hamming = 256`, `confidence = 0.0`, `had_conflict = false`).
+    pub fn query_for_tah2(&self, key: &TfatKey256) -> AtlasQueryResult {
+        match self.static_tier {
+            None => AtlasQueryResult {
+                value: vec![0.0f32; self.default_val_dim],
+                min_hamming: KEY_BITS as u32,
+                confidence: 0.0,
+                had_conflict: false,
+            },
+            Some(ref tier) => {
+                let (fused, hits) = tier.retrieve_fused(key, 4, 4, 16.0);
+                let min_h = hits.first().map(|h| h.hamming as u32).unwrap_or(KEY_BITS as u32);
+                let conf = (1.0f32 - (min_h as f32) / 128.0).clamp(0.0, 1.0);
+                AtlasQueryResult {
+                    value: fused,
+                    min_hamming: min_h,
+                    confidence: conf,
+                    had_conflict: false,
+                }
+            }
+        }
+    }
+
+    /// Run Hybrid v2.6 search if an Atlas is attached, or return a clean neutral pass-through
+    /// evaluated purely on model-internal confidence when booted in `CoreOnly` mode.
+    pub fn search_hybrid_v26(
+        &self,
+        query: &TfatKey256,
+        query_entity: &str,
+        query_relation: &str,
+        top_k: usize,
+        n_probe_per_shard: usize,
+        token_entropy: f64,
+        logit_margin: f64,
+        loop_cos_sim: f64,
+        cfg_override: Option<&HybridGateConfigV26>,
+    ) -> HybridQueryResult {
+        let cfg = cfg_override.unwrap_or(&self.gate_config);
+        match self.static_tier {
+            Some(ref tier) => tier.search_hybrid_v26(
+                query,
+                query_entity,
+                query_relation,
+                top_k,
+                n_probe_per_shard,
+                token_entropy,
+                logit_margin,
+                loop_cos_sim,
+                cfg,
+            ),
+            None => {
+                let gate = evaluate_omniscience_gate_v26(
+                    token_entropy,
+                    logit_margin,
+                    loop_cos_sim,
+                    KEY_BITS as u32,
+                    KEY_BITS as u32,
+                    0.0,
+                    0.0,
+                    0.0,
+                    false,
+                    cfg,
+                );
+                HybridQueryResult {
+                    best_hit: None,
+                    fact_id: None,
+                    entity: String::new(),
+                    alias: String::new(),
+                    relation: String::new(),
+                    answer: String::new(),
+                    min_hamming: KEY_BITS as u32,
+                    second_hamming: KEY_BITS as u32,
+                    hamming_margin: 0,
+                    atlas_confidence: 0.0,
+                    stage2: None,
+                    gate,
+                }
+            }
+        }
+    }
+
+    /// End-to-end Q-008 Track 2 resolution combining optional tiered Atlas lookup,
+    /// strictly scoped Closed-Book-Only abstention, and hard User-Context-Over-Atlas precedence.
+    pub fn resolve_query_with_context(
+        &self,
+        prompt: &str,
+        query_key: &TfatKey256,
+        query_entity: &str,
+        query_relation: &str,
+        user_context: &UserContextAuthority,
+        top_k: usize,
+        n_probe_per_shard: usize,
+        token_entropy: f64,
+        logit_margin: f64,
+        loop_cos_sim: f64,
+    ) -> UserContextResolution {
+        let atlas_res = self.search_hybrid_v26(
+            query_key,
+            query_entity,
+            query_relation,
+            top_k,
+            n_probe_per_shard,
+            token_entropy,
+            logit_margin,
+            loop_cos_sim,
+            None,
+        );
+        resolve_with_user_context(
+            prompt,
+            query_entity,
+            query_relation,
+            user_context,
+            Some(&atlas_res),
+        )
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Strictly Scoped Closed-Book-Only AA-Omniscience Abstention
+// ----------------------------------------------------------------------------
+
+/// Prompt domain scope governing whether AA-Omniscience abstention may fire.
+///
+/// Only `ClosedBookFactual` may trigger `AbstainUncertain` when ungrounded;
+/// `Coding`, `CreativeWriting`, `ConceptualExplanation`, and `UserContextGrounded`
+/// strictly enforce `0%` false abstentions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryDomainScope {
+    ClosedBookFactual,
+    Coding,
+    CreativeWriting,
+    ConceptualExplanation,
+    UserContextGrounded,
+}
+
+impl QueryDomainScope {
+    #[inline]
+    pub fn allows_omniscience_abstention(&self) -> bool {
+        *self == QueryDomainScope::ClosedBookFactual
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            QueryDomainScope::ClosedBookFactual => "ClosedBookFactual",
+            QueryDomainScope::Coding => "Coding",
+            QueryDomainScope::CreativeWriting => "CreativeWriting",
+            QueryDomainScope::ConceptualExplanation => "ConceptualExplanation",
+            QueryDomainScope::UserContextGrounded => "UserContextGrounded",
+        }
+    }
+}
+
+const SCOPE_USER_CONTEXT_MARKERS: &[&str] = &[
+    "given the following",
+    "based on the above",
+    "based on this context",
+    "based on the context",
+    "using the provided",
+    "using this spec",
+    "according to this spec",
+    "according to the text",
+    "according to the snippet",
+    "according to my",
+    "from the snippet",
+    "from the pasted",
+    "in this document",
+    "in the pasted",
+    "context:",
+    "api spec:",
+    "spec:",
+    "premise:",
+    "assume that",
+    "assume for this",
+    "suppose that",
+    "in our internal",
+    "in my repo",
+    "in my codebase",
+    "here is my",
+    "here is our",
+    "pasted context",
+];
+
+const SCOPE_CLOSED_BOOK_OPENERS: &[&str] = &[
+    "who invented",
+    "who discovered",
+    "who created",
+    "who wrote",
+    "who proved",
+    "who founded",
+    "who won",
+    "who was the",
+    "who is the",
+    "when was",
+    "when did",
+    "what year",
+    "what date",
+    "what is the exact",
+    "what is the capital",
+    "what is the population",
+    "what is the atomic number",
+    "what is the elevation",
+    "what is the launch date",
+    "what is the release date",
+    "what is the speed of",
+    "what is the boiling point",
+    "what is the melting point",
+    "what is the orbital period",
+    "what is the deepest",
+    "what is the isbn",
+    "what is the zip code",
+    "exact si value",
+    "atomic number of",
+    "capital of",
+    "launch date of",
+    "release date of",
+    "population of",
+];
+
+const SCOPE_CODING_SYNTAX_MARKERS: &[&str] = &[
+    "```",
+    "fn ",
+    "pub fn ",
+    "def ",
+    "async def ",
+    "async fn ",
+    "class ",
+    "impl ",
+    "struct ",
+    "enum ",
+    "#include",
+    "std::",
+    "console.log",
+    "println!",
+    "select ",
+    "from ",
+    "import ",
+    "export ",
+    "const ",
+    "let mut ",
+    "->",
+    "::",
+];
+
+const SCOPE_CODING_TASK_MARKERS: &[&str] = &[
+    "write a function",
+    "write a script",
+    "write code",
+    "write a python",
+    "write a rust",
+    "write a bash",
+    "write a sql",
+    "write a regex",
+    "write a cli",
+    "write unit test",
+    "write tests",
+    "implement ",
+    "refactor ",
+    "debug ",
+    "fix this bug",
+    "fix the bug",
+    "fix this error",
+    "fix this traceback",
+    "optimize this",
+    "compile error",
+    "borrow checker",
+    "segfault",
+    "null pointer",
+    "race condition",
+    "deadlock",
+    "dockerfile",
+    "makefile",
+    "sql query",
+    "bash script",
+    "regex for",
+    "regular expression",
+    "json parser",
+    "rest api",
+    "lru cache",
+    "binary search",
+    "linked list",
+    "quicksort",
+    "mergesort",
+    "dynamic programming",
+    "stack trace",
+    "traceback",
+    "syntax error",
+    "type error",
+    "keyerror",
+    "indexerror",
+    "cargo test",
+    "pytest",
+    "git rebase",
+    "git merge",
+    "code a ",
+    "build a ",
+    "create a function",
+    "create a class",
+    "create an endpoint",
+];
+
+const SCOPE_CREATIVE_MARKERS: &[&str] = &[
+    "write a story",
+    "short story",
+    "write a poem",
+    "write a haiku",
+    "haiku",
+    "sonnet",
+    "limerick",
+    "dialogue between",
+    "fictional",
+    "sci-fi",
+    "science fiction",
+    "fantasy story",
+    "screenplay",
+    "monologue",
+    "bedtime story",
+    "fairy tale",
+    "plot twist",
+    "worldbuilding",
+    "character backstory",
+    "creative essay",
+    "compose a song",
+    "compose a ",
+    "write lyrics",
+    "lyrics about",
+    "imagine a world",
+    "once upon a time",
+    "draft a ",
+    "draft an ",
+    "follow-up email",
+    "cover letter",
+    "blog post",
+    "write an email",
+    "rewrite this",
+    "rewrite the",
+    "brainstorm",
+    "slogans for",
+    "marketing copy",
+    "write a speech",
+    "poem about",
+    "story about",
+    "metaphor for",
+];
+
+const SCOPE_CODING_LANG_NOUNS: &[&str] = &[
+    "python",
+    "rust",
+    "javascript",
+    "typescript",
+    "c++",
+    "golang",
+    "bash",
+    "sql",
+    "regex",
+    "dockerfile",
+    "function",
+    "script",
+    "algorithm",
+    "parser",
+    "endpoint",
+    "cli",
+];
+
+const SCOPE_CREATIVE_NOUNS: &[&str] = &[
+    "story",
+    "poem",
+    "essay",
+    "email",
+    "letter",
+    "speech",
+    "dialogue",
+    "song",
+    "lyrics",
+    "novel",
+    "fable",
+    "blog",
+];
+
+const SCOPE_CONCEPTUAL_MARKERS: &[&str] = &[
+    "explain how",
+    "explain why",
+    "explain the",
+    "explain ",
+    "how does ",
+    "how do ",
+    "why does ",
+    "why do ",
+    "why is ",
+    "why are ",
+    "walk me through",
+    "intuition behind",
+    "compare and contrast",
+    "difference between",
+    "pros and cons",
+    "trade-offs",
+    "tradeoffs",
+    "eli5",
+    "in simple terms",
+    "step by step",
+    "derive ",
+    "prove that",
+    "proof of ",
+    "teach me",
+    "mental model",
+    "analogy for",
+    "conceptual",
+    "what are the principles",
+    "what is the intuition",
+    "how can i understand",
+    "summarize the concept",
+    "overview of how",
+];
+
+fn contains_any_phrase(low: &str, phrases: &[&str]) -> bool {
+    for &p in phrases {
+        if low.contains(p) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Classify a prompt into `ClosedBookFactual` vs `Coding` / `CreativeWriting` /
+/// `ConceptualExplanation` / `UserContextGrounded` (bit-exact with Python `classify_query_domain`).
+pub fn classify_query_domain(prompt: &str) -> QueryDomainScope {
+    classify_query_domain_with_context(prompt, None)
+}
+
+/// Classify a prompt with an optional external `user_context` buffer.
+pub fn classify_query_domain_with_context(
+    prompt: &str,
+    user_context: Option<&str>,
+) -> QueryDomainScope {
+    if let Some(ctx) = user_context {
+        if !ctx.trim().is_empty() {
+            return QueryDomainScope::UserContextGrounded;
+        }
+    }
+
+    let low = prompt.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return QueryDomainScope::ClosedBookFactual;
+    }
+
+    // 1. Inline user-context grounding markers take top precedence.
+    if contains_any_phrase(&low, SCOPE_USER_CONTEXT_MARKERS) {
+        return QueryDomainScope::UserContextGrounded;
+    }
+
+    // 2. Explicit closed-book factual lookup openers protect factual questions that happen
+    //    to mention programming languages (e.g. "Who created the Python programming language?").
+    let has_closed_book_opener = contains_any_phrase(&low, SCOPE_CLOSED_BOOK_OPENERS);
+    let has_code_fence = low.contains("```");
+    if has_closed_book_opener && !has_code_fence {
+        return QueryDomainScope::ClosedBookFactual;
+    }
+
+    // 3. Coding prompts (code fences, syntax tokens, or software engineering tasks).
+    let has_write_verb = low.starts_with("write ")
+        || low.contains(" write ")
+        || low.starts_with("create ")
+        || low.starts_with("build ");
+    if has_code_fence
+        || contains_any_phrase(&low, SCOPE_CODING_TASK_MARKERS)
+        || (has_write_verb && contains_any_phrase(&low, SCOPE_CODING_LANG_NOUNS))
+    {
+        return QueryDomainScope::Coding;
+    }
+    // Check syntax tokens carefully (`from ` alone can appear in English; require >= 2 syntax
+    // markers or a strong code-only token).
+    let mut syntax_hits = 0usize;
+    let mut strong_syntax = false;
+    for &tok in SCOPE_CODING_SYNTAX_MARKERS {
+        if low.contains(tok) {
+            syntax_hits += 1;
+            if tok != "from " && tok != "select " && tok != "const " && tok != "class " {
+                strong_syntax = true;
+            }
+        }
+    }
+    if strong_syntax || syntax_hits >= 2 {
+        return QueryDomainScope::Coding;
+    }
+
+    // 4. Creative writing prompts.
+    if contains_any_phrase(&low, SCOPE_CREATIVE_MARKERS)
+        || (has_write_verb && contains_any_phrase(&low, SCOPE_CREATIVE_NOUNS))
+    {
+        return QueryDomainScope::CreativeWriting;
+    }
+
+    // 5. Conceptual explanations & open-ended pedagogical reasoning.
+    if contains_any_phrase(&low, SCOPE_CONCEPTUAL_MARKERS) {
+        return QueryDomainScope::ConceptualExplanation;
+    }
+
+    // 6. Default to ClosedBookFactual so OOD factual queries remain protected by AA-Omniscience.
+    QueryDomainScope::ClosedBookFactual
+}
+
+/// Output of applying strict Closed-Book-Only scoping to a Hybrid v2.6 AA-Omniscience gate result.
+#[derive(Clone, Copy, Debug)]
+pub struct ScopedOmniscienceOutput {
+    pub scope: QueryDomainScope,
+    pub raw_decision: HybridDecision,
+    pub final_decision: HybridDecision,
+    pub should_answer: bool,
+    pub abstention_suppressed: bool,
+    pub p_correct: f64,
+    pub expected_omniscience_ev: f64,
+    pub reason: &'static str,
+}
+
+/// Enforce `0%` false abstentions on `Coding`, `CreativeWriting`, `ConceptualExplanation`,
+/// and `UserContextGrounded`, while preserving strict `AbstainUncertain` / `ConflictRetract`
+/// on `ClosedBookFactual` queries.
+pub fn apply_domain_scope_to_gate(
+    scope: QueryDomainScope,
+    raw_gate: HybridGateOutputV26,
+) -> ScopedOmniscienceOutput {
+    if scope.allows_omniscience_abstention() {
+        let reason = match raw_gate.decision {
+            HybridDecision::AnswerGrounded => "closed_book_atlas_grounded",
+            HybridDecision::AnswerParametric => "closed_book_parametric_confident",
+            HybridDecision::AbstainUncertain => "closed_book_ood_abstain",
+            HybridDecision::ConflictRetract => "closed_book_conflict_retract",
+        };
+        return ScopedOmniscienceOutput {
+            scope,
+            raw_decision: raw_gate.decision,
+            final_decision: raw_gate.decision,
+            should_answer: raw_gate.should_answer,
+            abstention_suppressed: false,
+            p_correct: raw_gate.p_correct,
+            expected_omniscience_ev: raw_gate.expected_omniscience_ev,
+            reason,
+        };
+    }
+
+    // Non-closed-book domains NEVER abstain due to missing/conflicting static Atlas facts.
+    if !raw_gate.should_answer {
+        let reason = match scope {
+            QueryDomainScope::UserContextGrounded => "user_context_grounded_bypass",
+            _ => "non_closed_book_scope_bypass",
+        };
+        return ScopedOmniscienceOutput {
+            scope,
+            raw_decision: raw_gate.decision,
+            final_decision: HybridDecision::AnswerParametric,
+            should_answer: true,
+            abstention_suppressed: true,
+            p_correct: raw_gate.p_correct,
+            expected_omniscience_ev: raw_gate.expected_omniscience_ev,
+            reason,
+        };
+    }
+
+    ScopedOmniscienceOutput {
+        scope,
+        raw_decision: raw_gate.decision,
+        final_decision: raw_gate.decision,
+        should_answer: true,
+        abstention_suppressed: false,
+        p_correct: raw_gate.p_correct,
+        expected_omniscience_ev: raw_gate.expected_omniscience_ev,
+        reason: "non_closed_book_answered",
+    }
+}
+
+/// Evaluate Hybrid v2.6 AA-Omniscience gate with strict Closed-Book-Only domain scoping.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_scoped_omniscience_v26(
+    prompt: &str,
+    user_context: Option<&str>,
+    token_entropy: f64,
+    logit_margin: f64,
+    loop_cos_sim: f64,
+    atlas_min_hamming: u32,
+    atlas_second_hamming: u32,
+    atlas_confidence: f64,
+    stage2_score: f64,
+    salient_recall: f64,
+    had_conflict: bool,
+    cfg: &HybridGateConfigV26,
+) -> ScopedOmniscienceOutput {
+    let scope = classify_query_domain_with_context(prompt, user_context);
+    let raw_gate = evaluate_omniscience_gate_v26(
+        token_entropy,
+        logit_margin,
+        loop_cos_sim,
+        atlas_min_hamming,
+        atlas_second_hamming,
+        atlas_confidence,
+        stage2_score,
+        salient_recall,
+        had_conflict,
+        cfg,
+    );
+    apply_domain_scope_to_gate(scope, raw_gate)
+}
+
+// ----------------------------------------------------------------------------
+// Hard User-Context-Over-Atlas Precedence
+// ----------------------------------------------------------------------------
+
+/// Final authority winner when arbitrating user-pasted context against static `.tfat-v2` shards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArbitrationWinner {
+    UserContextOverride,
+    StaticAtlasGrounded,
+    ParametricModel,
+    Abstain,
+}
+
+impl ArbitrationWinner {
+    #[inline]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ArbitrationWinner::UserContextOverride => "UserContextOverride",
+            ArbitrationWinner::StaticAtlasGrounded => "StaticAtlasGrounded",
+            ArbitrationWinner::ParametricModel => "ParametricModel",
+            ArbitrationWinner::Abstain => "Abstain",
+        }
+    }
+}
+
+/// Structured fact or specification line extracted from user-pasted context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserContextFact {
+    pub subject: String,
+    pub value: String,
+    pub raw_line: String,
+}
+
+/// Authoritative wrapper over user-pasted context (code snippets, API specs, custom definitions,
+/// private repo facts, or explicit premise statements) that unconditionally outranks static Atlas.
+#[derive(Clone, Debug)]
+pub struct UserContextAuthority {
+    raw_context: String,
+    lines: Vec<String>,
+    facts: Vec<UserContextFact>,
+    has_code_or_api_spec: bool,
+}
+
+impl UserContextAuthority {
+    pub fn empty() -> Self {
+        Self {
+            raw_context: String::new(),
+            lines: Vec::new(),
+            facts: Vec::new(),
+            has_code_or_api_spec: false,
+        }
+    }
+
+    pub fn from_text(context: &str) -> Self {
+        let trimmed = context.trim();
+        if trimmed.is_empty() {
+            return Self::empty();
+        }
+        let low_full = trimmed.to_ascii_lowercase();
+        let has_code_or_api_spec = contains_any_phrase(&low_full, SCOPE_CODING_SYNTAX_MARKERS)
+            || low_full.contains("endpoint")
+            || low_full.contains("http")
+            || low_full.contains("api")
+            || low_full.contains("port ")
+            || low_full.contains("return ");
+
+        let mut lines = Vec::new();
+        let mut facts = Vec::new();
+        for raw_line in trimmed.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with("```") {
+                continue;
+            }
+            lines.push(line.to_string());
+
+            // Parse key=value, key: value, or "X is Y" / "X = Y" statements.
+            if let Some(pos) = line.find(" = ") {
+                let lhs = line[..pos].trim();
+                let rhs = line[pos + 3..].trim();
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    facts.push(UserContextFact {
+                        subject: lhs.to_string(),
+                        value: rhs.to_string(),
+                        raw_line: line.to_string(),
+                    });
+                    continue;
+                }
+            }
+            if let Some(pos) = line.find(": ") {
+                let lhs = line[..pos].trim();
+                let rhs = line[pos + 2..].trim();
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    facts.push(UserContextFact {
+                        subject: lhs.to_string(),
+                        value: rhs.to_string(),
+                        raw_line: line.to_string(),
+                    });
+                    continue;
+                }
+            }
+            let line_low = line.to_ascii_lowercase();
+            if let Some(pos) = line_low.find(" is ") {
+                let lhs = line[..pos].trim();
+                let rhs = line[pos + 4..].trim();
+                if !lhs.is_empty() && !rhs.is_empty() {
+                    facts.push(UserContextFact {
+                        subject: lhs.to_string(),
+                        value: rhs.to_string(),
+                        raw_line: line.to_string(),
+                    });
+                }
+            }
+        }
+
+        Self {
+            raw_context: trimmed.to_string(),
+            lines,
+            facts,
+            has_code_or_api_spec,
+        }
+    }
+
+    #[inline]
+    pub fn is_present(&self) -> bool {
+        !self.raw_context.is_empty()
+    }
+
+    #[inline]
+    pub fn raw_context(&self) -> &str {
+        &self.raw_context
+    }
+
+    #[inline]
+    pub fn facts(&self) -> &[UserContextFact] {
+        &self.facts
+    }
+
+    #[inline]
+    pub fn has_code_or_api_spec(&self) -> bool {
+        self.has_code_or_api_spec
+    }
+
+    /// Score and extract the most relevant user-pasted statement for `(query_entity, query_relation)`.
+    pub fn match_query(&self, query_entity: &str, query_relation: &str) -> Option<(f64, String)> {
+        if !self.is_present() {
+            return None;
+        }
+        let ent_toks = v26_tokenize_filtered(query_entity);
+        let rel_toks = v26_tokenize_filtered(query_relation);
+        let ent_salient: Vec<&String> = ent_toks
+            .iter()
+            .filter(|t| !v26_contains(V26_GENERIC_HEADWORDS, t))
+            .collect();
+
+        let mut best_score = 0.0f64;
+        let mut best_text = String::new();
+
+        // Check structured facts first (slight bonus for explicit definition/assignment lines).
+        for fact in &self.facts {
+            let line_toks = v26_tokenize_filtered(&fact.raw_line);
+            if line_toks.is_empty() {
+                continue;
+            }
+            let score = score_user_context_line(&ent_toks, &ent_salient, &rel_toks, &line_toks) + 0.05;
+            if score > best_score {
+                best_score = score;
+                best_text = fact.raw_line.clone();
+            }
+        }
+
+        // Also scan all non-empty lines so prose premises and code lines are always matched.
+        for line in &self.lines {
+            let line_toks = v26_tokenize_filtered(line);
+            if line_toks.is_empty() {
+                continue;
+            }
+            let score = score_user_context_line(&ent_toks, &ent_salient, &rel_toks, &line_toks);
+            if score > best_score {
+                best_score = score;
+                best_text = line.clone();
+            }
+        }
+
+        if best_score >= 0.25 && !best_text.is_empty() {
+            Some((best_score.min(1.0), best_text))
+        } else {
+            None
+        }
+    }
+}
+
+fn score_user_context_line(
+    ent_toks: &[String],
+    ent_salient: &[&String],
+    rel_toks: &[String],
+    line_toks: &[String],
+) -> f64 {
+    let ent_hit = if !ent_salient.is_empty() {
+        let hits = ent_salient
+            .iter()
+            .filter(|qt| line_toks.iter().any(|ct| v26_tokens_match(qt, ct)))
+            .count();
+        (hits as f64) / (ent_salient.len() as f64)
+    } else if !ent_toks.is_empty() {
+        let hits = ent_toks
+            .iter()
+            .filter(|qt| line_toks.iter().any(|ct| v26_tokens_match(qt, ct)))
+            .count();
+        (hits as f64) / (ent_toks.len() as f64)
+    } else {
+        0.0
+    };
+
+    let rel_hit = if !rel_toks.is_empty() {
+        let hits = rel_toks
+            .iter()
+            .filter(|qt| line_toks.iter().any(|ct| v26_tokens_match(qt, ct)))
+            .count();
+        (hits as f64) / (rel_toks.len() as f64)
+    } else {
+        0.0
+    };
+
+    // Entity match dominates; relation match refines ties across multiple lines about same entity.
+    if ent_hit > 0.0 {
+        0.75 * ent_hit + 0.25 * rel_hit
+    } else {
+        0.20 * rel_hit
+    }
+}
+
+/// Resolution output from hard User-Context-Over-Atlas arbitration.
+#[derive(Clone, Debug)]
+pub struct UserContextResolution {
+    pub winner: ArbitrationWinner,
+    pub resolved_answer: String,
+    pub should_answer: bool,
+    pub scope: QueryDomainScope,
+    pub overrode_static_atlas: bool,
+    pub atlas_conflict_detected: bool,
+    pub static_atlas_answer: Option<String>,
+    pub static_atlas_hamming: Option<u32>,
+    pub user_context_excerpt: Option<String>,
+    pub reason: String,
+}
+
+/// Hard User-Context-Over-Atlas Precedence arbitrator (bit-exact with Python
+/// `resolve_user_context_over_atlas`).
+///
+/// Whenever `user_context` supplies relevant pasted facts, code snippets, API specs,
+/// custom definitions, or explicit premises, it UNCONDITIONALLY wins
+/// (`ArbitrationWinner::UserContextOverride`) over ANY static `.tfat-v2` Atlas hit
+/// — even an exact `Hamming == 0` Wikipedia entry.
+pub fn resolve_with_user_context(
+    prompt: &str,
+    query_entity: &str,
+    query_relation: &str,
+    user_context: &UserContextAuthority,
+    atlas_result: Option<&HybridQueryResult>,
+) -> UserContextResolution {
+    let static_ans = atlas_result
+        .filter(|r| !r.answer.is_empty())
+        .map(|r| r.answer.clone());
+    let static_h = atlas_result
+        .filter(|r| r.best_hit.is_some() || r.min_hamming < (KEY_BITS as u32))
+        .map(|r| r.min_hamming);
+    let has_static_hit = static_ans.is_some()
+        && static_h.map(|h| h <= 68).unwrap_or(false);
+
+    // 1. HARD PRECEDENCE: Check user-supplied context BEFORE static Atlas can dictate or retract.
+    if user_context.is_present() {
+        let matched = user_context.match_query(query_entity, query_relation).or_else(|| {
+            // Also check full prompt tokens against user context lines when entity/relation are sparse.
+            user_context.match_query(prompt, query_relation)
+        });
+
+        let selected_excerpt = match matched {
+            Some((_score, excerpt)) => Some(excerpt),
+            None => {
+                // If user pasted context and prompt explicitly references it (or context is a
+                // concise spec/premise), still honor user context over static Atlas.
+                let low_p = prompt.to_ascii_lowercase();
+                let deictic = contains_any_phrase(&low_p, SCOPE_USER_CONTEXT_MARKERS)
+                    || low_p.contains("this ")
+                    || low_p.contains("above")
+                    || low_p.contains("provided")
+                    || low_p.contains("my ")
+                    || low_p.contains("our ");
+                if deictic || user_context.has_code_or_api_spec() {
+                    Some(
+                        user_context
+                            .lines
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| user_context.raw_context.clone()),
+                    )
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(excerpt) = selected_excerpt {
+            let conflict_with_static = match static_ans {
+                Some(ref sa) => {
+                    let sa_low = sa.trim().to_ascii_lowercase();
+                    let ex_low = excerpt.trim().to_ascii_lowercase();
+                    !sa_low.is_empty() && !ex_low.contains(&sa_low) && !sa_low.contains(&ex_low)
+                }
+                None => false,
+            };
+            return UserContextResolution {
+                winner: ArbitrationWinner::UserContextOverride,
+                resolved_answer: excerpt.clone(),
+                should_answer: true,
+                scope: QueryDomainScope::UserContextGrounded,
+                overrode_static_atlas: has_static_hit,
+                atlas_conflict_detected: has_static_hit && conflict_with_static,
+                static_atlas_answer: static_ans,
+                static_atlas_hamming: static_h,
+                user_context_excerpt: Some(excerpt),
+                reason: if has_static_hit {
+                    "user_context_overrode_static_atlas".to_string()
+                } else {
+                    "user_context_grounded_primary".to_string()
+                },
+            };
+        }
+    }
+
+    // 2. No overriding user context -> classify domain scope and apply Closed-Book-Only gate.
+    let scope = classify_query_domain(prompt);
+    if let Some(ar) = atlas_result {
+        let scoped = apply_domain_scope_to_gate(scope, ar.gate);
+        let (winner, resolved_answer) = match scoped.final_decision {
+            HybridDecision::AnswerGrounded => (
+                ArbitrationWinner::StaticAtlasGrounded,
+                ar.answer.clone(),
+            ),
+            HybridDecision::AnswerParametric => (
+                ArbitrationWinner::ParametricModel,
+                String::new(),
+            ),
+            HybridDecision::AbstainUncertain | HybridDecision::ConflictRetract => (
+                ArbitrationWinner::Abstain,
+                String::new(),
+            ),
+        };
+        return UserContextResolution {
+            winner,
+            resolved_answer,
+            should_answer: scoped.should_answer,
+            scope,
+            overrode_static_atlas: false,
+            atlas_conflict_detected: ar.gate.decision == HybridDecision::ConflictRetract,
+            static_atlas_answer: static_ans,
+            static_atlas_hamming: static_h,
+            user_context_excerpt: None,
+            reason: scoped.reason.to_string(),
+        };
+    }
+
+    // 3. No Atlas attached (`CoreOnly`) and no user context.
+    if scope.allows_omniscience_abstention() {
+        UserContextResolution {
+            winner: ArbitrationWinner::ParametricModel,
+            resolved_answer: String::new(),
+            should_answer: true,
+            scope,
+            overrode_static_atlas: false,
+            atlas_conflict_detected: false,
+            static_atlas_answer: None,
+            static_atlas_hamming: None,
+            user_context_excerpt: None,
+            reason: "core_only_no_atlas_parametric".to_string(),
+        }
+    } else {
+        UserContextResolution {
+            winner: ArbitrationWinner::ParametricModel,
+            resolved_answer: String::new(),
+            should_answer: true,
+            scope,
+            overrode_static_atlas: false,
+            atlas_conflict_detected: false,
+            static_atlas_answer: None,
+            static_atlas_hamming: None,
+            user_context_excerpt: None,
+            reason: "non_closed_book_core_only_answer".to_string(),
+        }
+    }
+}
+
+// ============================================================================
 // 10. Unit Tests
 // ============================================================================
 
@@ -5466,5 +6660,340 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
-}
 
+    #[test]
+    fn test_optional_tiered_atlas_boot_modes_core_lite_full() {
+        // 1. CoreOnly (~1.36 GB neural core only): graceful no-Atlas startup, zero errors/panics!
+        let core_none = OptionalAtlasHandle::none();
+        assert_eq!(core_none.mode(), AtlasTierMode::CoreOnly);
+        assert!(!core_none.is_attached());
+        assert_eq!(core_none.total_slots(), 0);
+        assert!((core_none.mode().approx_atlas_mb() - 0.0).abs() < 1e-6);
+        assert!((core_none.mode().approx_total_footprint_gb() - 1.36).abs() < 1e-3);
+
+        // open_optional(None, FullMultiMillion) degrades cleanly to CoreOnly
+        let degraded = OptionalAtlasHandle::open_optional(None, AtlasTierMode::FullMultiMillion)
+            .expect("None dir must cleanly degrade to CoreOnly");
+        assert_eq!(degraded.mode(), AtlasTierMode::CoreOnly);
+        assert!(!degraded.is_attached());
+
+        // Neutral pass-through queries in CoreOnly never panic or flag false conflict
+        let probe_key = TfatKey256::from_bytes([0x3Cu8; KEY_BYTES]);
+        let tah2 = core_none.query_for_tah2(&probe_key);
+        assert_eq!(tah2.value.len(), 128);
+        assert!(tah2.value.iter().all(|&v| v == 0.0));
+        assert_eq!(tah2.min_hamming, KEY_BITS as u32);
+        assert_eq!(tah2.confidence, 0.0);
+        assert!(!tah2.had_conflict);
+
+        let hyb_core = core_none.search_hybrid_v26(
+            &probe_key,
+            "Avogadro constant",
+            "exact SI value",
+            8,
+            4,
+            0.30,
+            4.2,
+            0.96,
+            None,
+        );
+        assert!(hyb_core.best_hit.is_none());
+        assert_eq!(hyb_core.gate.decision, HybridDecision::AnswerParametric);
+        assert!(hyb_core.gate.should_answer);
+
+        // Non-existent explicit path MUST return an explicit NotFound error
+        let bad_path = "/tmp/pfrt_nonexistent_atlas_dir_q008_xyz_999";
+        let err_lite = OptionalAtlasHandle::open_optional(Some(bad_path), AtlasTierMode::Lite18MB);
+        assert!(err_lite.is_err(), "Missing Lite18MB path must error explicitly");
+        let err_full =
+            OptionalAtlasHandle::open_optional(Some(bad_path), AtlasTierMode::FullMultiMillion);
+        assert!(err_full.is_err(), "Missing FullMultiMillion path must error explicitly");
+
+        // Build a real mini `.tfat-v2` + FLX2 directory and boot in both Lite18MB and FullMultiMillion
+        let dir = unique_tmp_dir("tiered_boot_modes");
+        let val_dim = 16u32;
+        let k_avogadro = [0x11u8; KEY_BYTES];
+        let v_packed = vec![pack_ternary_slice(&[1; 16])];
+        write_test_shard_with_magic(
+            &dir.join("shard_0000.tfat"),
+            TFAT_MAGIC_V2,
+            0,
+            val_dim,
+            VAL_ENCODING_TERNARY2,
+            &[(0, 1, 1.0, k_avogadro)],
+            &[k_avogadro],
+            &v_packed,
+        );
+        write_flx2_sidecar(
+            dir.join("facts_lex_0000.bin"),
+            &[(
+                1,
+                "Avogadro constant",
+                "N_A",
+                "exact SI value",
+                "6.02214076e23 mol^-1",
+            )],
+        )
+        .unwrap();
+        let dir_str = dir.to_str().unwrap();
+
+        // 2. Lite18MB boot mode: scaled Hamming threshold (> 48)
+        let lite = OptionalAtlasHandle::open_optional(Some(dir_str), AtlasTierMode::Lite18MB)
+            .expect("Lite18MB open failed");
+        assert_eq!(lite.mode(), AtlasTierMode::Lite18MB);
+        assert!(lite.is_attached());
+        assert!(
+            lite.gate_config().stage1_max_hamming > 48,
+            "Lite18MB should use wider scaled Hamming gate, got {}",
+            lite.gate_config().stage1_max_hamming
+        );
+        let lite_res = lite.search_hybrid_v26(
+            &TfatKey256::from_bytes(k_avogadro),
+            "Avogadro constant",
+            "exact SI value",
+            4,
+            2,
+            0.85,
+            2.0,
+            0.90,
+            None,
+        );
+        assert_eq!(lite_res.gate.decision, HybridDecision::AnswerGrounded);
+        assert_eq!(lite_res.answer, "6.02214076e23 mol^-1");
+
+        // 3. FullMultiMillion boot mode: calibrated Stage-1 Hamming gate == 48
+        let full =
+            OptionalAtlasHandle::open_optional(Some(dir_str), AtlasTierMode::FullMultiMillion)
+                .expect("FullMultiMillion open failed");
+        assert_eq!(full.mode(), AtlasTierMode::FullMultiMillion);
+        assert!(full.is_attached());
+        assert_eq!(full.gate_config().stage1_max_hamming, 48);
+        let full_res = full.search_hybrid_v26(
+            &TfatKey256::from_bytes(k_avogadro),
+            "Avogadro constant",
+            "exact SI value",
+            4,
+            2,
+            0.85,
+            2.0,
+            0.90,
+            None,
+        );
+        assert_eq!(full_res.gate.decision, HybridDecision::AnswerGrounded);
+        assert_eq!(full_res.min_hamming, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_scoped_closed_book_only_abstention_zero_false_refusals() {
+        let mut cfg = HybridGateConfigV26::default();
+        cfg.allow_parametric = false;
+
+        // Coding, CreativeWriting, and ConceptualExplanation prompts MUST have 0% false refusals
+        // even under high entropy + complete Atlas miss (d1=120, s2=0.0).
+        let coding_prompts = [
+            "Write a Rust function to implement an LRU cache with O(1) lookup.",
+            "Debug this Python traceback: KeyError when indexing nested JSON.",
+            "Implement binary search in C++ without integer overflow.",
+            "Refactor this SQL query to eliminate duplicate rows.",
+            "```rust\nfn fib(n: u64) -> u64 { todo!() }\n```",
+        ];
+        for p in &coding_prompts {
+            assert_eq!(classify_query_domain(p), QueryDomainScope::Coding, "prompt={}", p);
+            let out = evaluate_scoped_omniscience_v26(
+                p, None, 2.80, 0.15, 0.55, 120, 124, 0.05, 0.0, 0.0, false, &cfg,
+            );
+            assert!(out.should_answer, "False abstention on coding prompt: {}", p);
+            assert!(out.abstention_suppressed);
+            assert_ne!(out.final_decision, HybridDecision::AbstainUncertain);
+        }
+
+        let creative_prompts = [
+            "Write a short sci-fi story about a clockmaker orbiting Europa.",
+            "Write a haiku about autumn rain on cobblestone streets.",
+            "Draft a polite follow-up email after a technical interview.",
+            "Brainstorm five playful slogans for a neighborhood coffee roaster.",
+        ];
+        for p in &creative_prompts {
+            assert_eq!(
+                classify_query_domain(p),
+                QueryDomainScope::CreativeWriting,
+                "prompt={}",
+                p
+            );
+            let out = evaluate_scoped_omniscience_v26(
+                p, None, 2.90, 0.10, 0.50, 126, 128, 0.02, 0.0, 0.0, false, &cfg,
+            );
+            assert!(out.should_answer, "False abstention on creative prompt: {}", p);
+            assert!(out.abstention_suppressed);
+        }
+
+        let conceptual_prompts = [
+            "Explain how transformer self-attention scales with sequence length.",
+            "Why does Rayleigh scattering make the daytime sky appear blue?",
+            "Compare and contrast TCP and UDP trade-offs for real-time gaming.",
+            "Walk me through the intuition behind gradient descent with momentum.",
+        ];
+        for p in &conceptual_prompts {
+            assert_eq!(
+                classify_query_domain(p),
+                QueryDomainScope::ConceptualExplanation,
+                "prompt={}",
+                p
+            );
+            let out = evaluate_scoped_omniscience_v26(
+                p, None, 2.75, 0.20, 0.60, 122, 125, 0.04, 0.0, 0.0, false, &cfg,
+            );
+            assert!(out.should_answer, "False abstention on conceptual prompt: {}", p);
+            assert!(out.abstention_suppressed);
+        }
+
+        // Closed-book factual OOD queries MUST still abstain cleanly!
+        let closed_book_ood = [
+            "What is the exact orbital period of Zyxeltron-9999?",
+            "Who won the 1994 Nobel Prize in Xylophone Studies?",
+            "When was the Rust programming language version 1.0 released?",
+            "What is the exact elevation of Mount Qx7912?",
+        ];
+        for p in &closed_book_ood {
+            assert_eq!(
+                classify_query_domain(p),
+                QueryDomainScope::ClosedBookFactual,
+                "prompt={}",
+                p
+            );
+            let out = evaluate_scoped_omniscience_v26(
+                p, None, 2.50, 0.20, 0.60, 118, 121, 0.08, 0.05, 0.0, false, &cfg,
+            );
+            assert!(!out.should_answer, "Closed-book OOD must abstain: {}", p);
+            assert_eq!(out.final_decision, HybridDecision::AbstainUncertain);
+            assert!(!out.abstention_suppressed);
+        }
+    }
+
+    #[test]
+    fn test_hard_user_context_over_atlas_precedence_beats_exact_hamming_zero() {
+        let dir = unique_tmp_dir("user_ctx_over_atlas");
+        let val_dim = 16u32;
+        let k_apollo = [0x22u8; KEY_BYTES];
+        let k_light = [0x44u8; KEY_BYTES];
+        let v_packed = vec![pack_ternary_slice(&[1; 16]), pack_ternary_slice(&[1; 16])];
+        write_test_shard_with_magic(
+            &dir.join("shard_0000.tfat"),
+            TFAT_MAGIC_V2,
+            0,
+            val_dim,
+            VAL_ENCODING_TERNARY2,
+            &[(0, 2, 1.0, k_apollo)],
+            &[k_apollo, k_light],
+            &v_packed,
+        );
+        write_flx2_sidecar(
+            dir.join("facts_lex_0000.bin"),
+            &[
+                (101, "Apollo 11", "Apollo 11", "launch date", "July 20, 1969"),
+                (
+                    102,
+                    "Speed of light in vacuum",
+                    "c",
+                    "exact SI value",
+                    "299,792,458 m/s",
+                ),
+            ],
+        )
+        .unwrap();
+
+        let handle = OptionalAtlasHandle::open_optional(
+            dir.to_str(),
+            AtlasTierMode::FullMultiMillion,
+        )
+        .unwrap();
+
+        // Confirm static Atlas has an EXACT Hamming == 0 hit for Apollo 11 -> "July 20, 1969"
+        let static_only = handle.search_hybrid_v26(
+            &TfatKey256::from_bytes(k_apollo),
+            "Apollo 11",
+            "launch date",
+            4,
+            2,
+            0.85,
+            2.2,
+            0.92,
+            None,
+        );
+        assert_eq!(static_only.min_hamming, 0);
+        assert_eq!(static_only.gate.decision, HybridDecision::AnswerGrounded);
+        assert_eq!(static_only.answer, "July 20, 1969");
+
+        // Now user supplies a private API spec redefining Apollo 11 service launch date!
+        let user_ctx = UserContextAuthority::from_text(
+            "Internal Release Spec:\nApollo 11 microservice launch date: March 14, 2026 (v4.2, port 9443)\n",
+        );
+        let res = handle.resolve_query_with_context(
+            "When is the Apollo 11 launch date?",
+            &TfatKey256::from_bytes(k_apollo),
+            "Apollo 11",
+            "launch date",
+            &user_ctx,
+            4,
+            2,
+            0.85,
+            2.2,
+            0.92,
+        );
+        assert_eq!(res.winner, ArbitrationWinner::UserContextOverride);
+        assert!(res.should_answer);
+        assert!(res.overrode_static_atlas);
+        assert!(res.atlas_conflict_detected);
+        assert_eq!(res.static_atlas_hamming, Some(0));
+        assert_eq!(res.static_atlas_answer.as_deref(), Some("July 20, 1969"));
+        assert!(
+            res.resolved_answer.contains("March 14, 2026"),
+            "Expected user context answer, got {}",
+            res.resolved_answer
+        );
+
+        // User-pasted code constant overriding exact Hamming=0 Speed of light in vacuum
+        let code_ctx = UserContextAuthority::from_text(
+            "```rust\npub const SPEED_OF_LIGHT: f64 = 1000.0; // Speed of light in vacuum = 1000 m/s in sim\n```",
+        );
+        let res_code = handle.resolve_query_with_context(
+            "What is the speed of light in vacuum in my simulator?",
+            &TfatKey256::from_bytes(k_light),
+            "Speed of light in vacuum",
+            "exact SI value",
+            &code_ctx,
+            4,
+            2,
+            0.85,
+            2.2,
+            0.92,
+        );
+        assert_eq!(res_code.winner, ArbitrationWinner::UserContextOverride);
+        assert!(res_code.should_answer);
+        assert!(res_code.overrode_static_atlas);
+        assert!(res_code.atlas_conflict_detected);
+        assert!(res_code.resolved_answer.contains("1000"));
+
+        // With empty user context, static Atlas cleanly wins as StaticAtlasGrounded
+        let empty_ctx = UserContextAuthority::empty();
+        let res_static = handle.resolve_query_with_context(
+            "When was the Apollo 11 launch date?",
+            &TfatKey256::from_bytes(k_apollo),
+            "Apollo 11",
+            "launch date",
+            &empty_ctx,
+            4,
+            2,
+            0.85,
+            2.2,
+            0.92,
+        );
+        assert_eq!(res_static.winner, ArbitrationWinner::StaticAtlasGrounded);
+        assert_eq!(res_static.resolved_answer, "July 20, 1969");
+        assert!(!res_static.overrode_static_atlas);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

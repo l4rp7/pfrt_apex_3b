@@ -1401,6 +1401,873 @@ class SemanticFactAtlasQuerier:
 
 
 # ============================================================================
+# 3B. Q-008 Track 2: Optional Tiered Atlas Boot Modes, Strictly Scoped
+#     Closed-Book-Only Abstention & Hard User-Context-Over-Atlas Precedence
+#     (Bit-Exact Behavioral Parity with `rust/src/tfat_atlas.rs`)
+# ============================================================================
+
+
+class AtlasTierMode(str, Enum):
+    """Startup tier for optional `.tfat-v2` Fact Atlas mounting."""
+
+    CORE_ONLY = "core_only"
+    LITE_18MB = "lite_18mb"
+    FULL_5M_10M = "full_5m_10m"
+
+    @property
+    def approx_atlas_mb(self) -> float:
+        if self == AtlasTierMode.CORE_ONLY:
+            return 0.0
+        if self == AtlasTierMode.LITE_18MB:
+            return 18.0
+        return 1800.0
+
+    @property
+    def approx_total_footprint_gb(self) -> float:
+        return round(1.36 + (self.approx_atlas_mb / 1024.0), 3)
+
+    @property
+    def default_reference_slots(self) -> int:
+        if self == AtlasTierMode.CORE_ONLY:
+            return 0
+        if self == AtlasTierMode.LITE_18MB:
+            return 250_000
+        return 5_708_392
+
+    @property
+    def default_stage1_max_hamming(self) -> int:
+        if self == AtlasTierMode.CORE_ONLY:
+            return 0
+        return recommended_max_hamming_v26(self.default_reference_slots, stage2_active=True)
+
+    def calibrated_gate_config(
+        self,
+        actual_slots: Optional[int] = None,
+        allow_parametric: bool = True,
+    ) -> HybridGateConfigV26:
+        if self == AtlasTierMode.CORE_ONLY:
+            return HybridGateConfigV26(
+                stage1_max_hamming=0,
+                stage1_rescue_max_hamming=0,
+                atlas_total_slots=0,
+                allow_parametric=True,
+            )
+        if self == AtlasTierMode.LITE_18MB:
+            raw = self.default_reference_slots if actual_slots is None else int(actual_slots)
+            slots = max(50_000, min(600_000, raw))
+            base = HybridGateConfigV26.for_atlas_scale(slots, allow_parametric=allow_parametric)
+            return dataclasses.replace(
+                base,
+                stage1_rescue_max_hamming=min(74, base.stage1_max_hamming + 18),
+            )
+        raw = self.default_reference_slots if actual_slots is None else int(actual_slots)
+        slots = max(5_708_392, raw)
+        return HybridGateConfigV26.for_atlas_scale(slots, allow_parametric=allow_parametric)
+
+
+class OptionalAtlasClient:
+    """Optional `.tfat-v2` Fact Atlas client supporting graceful `core_only` no-Atlas boot,
+    `lite_18mb`, and `full_5m_10m` tiers with zero errors in `core_only` mode.
+    """
+
+    def __init__(
+        self,
+        mode: AtlasTierMode,
+        querier: Optional[SemanticFactAtlasQuerier],
+        gate_cfg: HybridGateConfigV26,
+    ) -> None:
+        self.mode = mode
+        self._querier = querier
+        self.gate_config = gate_cfg
+
+    @classmethod
+    def none(cls) -> "OptionalAtlasClient":
+        """Boot cleanly in `core_only` (~1.36 GB neural core only) mode without Atlas files."""
+        return cls(
+            mode=AtlasTierMode.CORE_ONLY,
+            querier=None,
+            gate_cfg=AtlasTierMode.CORE_ONLY.calibrated_gate_config(None, allow_parametric=True),
+        )
+
+    @classmethod
+    def open_optional(
+        cls,
+        atlas_dir: Optional[Any],
+        mode: AtlasTierMode = AtlasTierMode.FULL_5M_10M,
+    ) -> "OptionalAtlasClient":
+        """Open an optional `.tfat-v2` Atlas directory.
+
+        - When `atlas_dir` is `None` or `mode == AtlasTierMode.CORE_ONLY`, cleanly degrades to
+          `core_only` with zero errors.
+        - When `atlas_dir` is explicitly provided for `lite_18mb` or `full_5m_10m` and does not
+          exist, explicitly raises `FileNotFoundError`.
+        """
+        if atlas_dir is None or mode == AtlasTierMode.CORE_ONLY:
+            return cls.none()
+        path = Path(atlas_dir)
+        if not path.exists() or not (path / "manifest.json").is_file():
+            raise FileNotFoundError(
+                f"Requested {mode.value} .tfat-v2 atlas directory does not exist or lacks manifest.json: {path}"
+            )
+        q = SemanticFactAtlasQuerier(path)
+        total_slots = int(q.manifest.get("total_slots", 0))
+        cfg = mode.calibrated_gate_config(actual_slots=total_slots, allow_parametric=True)
+        return cls(mode=mode, querier=q, gate_cfg=cfg)
+
+    @property
+    def is_attached(self) -> bool:
+        return self._querier is not None
+
+    @property
+    def total_slots(self) -> int:
+        if self._querier is None:
+            return 0
+        return int(self._querier.manifest.get("total_slots", 0))
+
+    def query(self, entity: str, relation: str, domain: str = "general") -> Dict[str, Any]:
+        if self._querier is None:
+            return {
+                "best_slot": None,
+                "min_hamming": KEY_BITS,
+                "second_hamming": KEY_BITS,
+                "hamming_margin": 0,
+                "confidence": 0.0,
+                "atlas_mode": self.mode.value,
+                "atlas_attached": False,
+                "fact": None,
+            }
+        res = self._querier.query(entity, relation, domain)
+        res["atlas_mode"] = self.mode.value
+        res["atlas_attached"] = True
+        return res
+
+    def query_hybrid_v26(
+        self,
+        entity: str,
+        relation: str,
+        domain: str = "general",
+        top_k: int = 16,
+        token_entropy: float = 0.85,
+        logit_margin: float = 2.0,
+        loop_cos_sim: float = 0.90,
+        gate_cfg: Optional[HybridGateConfigV26] = None,
+    ) -> Dict[str, Any]:
+        cfg = gate_cfg or self.gate_config
+        if self._querier is None:
+            gate = evaluate_omniscience_gate_v26(
+                token_entropy=token_entropy,
+                logit_margin=logit_margin,
+                loop_cos_sim=loop_cos_sim,
+                atlas_min_hamming=KEY_BITS,
+                atlas_second_hamming=KEY_BITS,
+                atlas_confidence=0.0,
+                stage2_score=0.0,
+                salient_recall=0.0,
+                had_conflict=False,
+                cfg=cfg,
+            )
+            return {
+                "best_slot": None,
+                "min_hamming": KEY_BITS,
+                "second_hamming": KEY_BITS,
+                "hamming_margin": 0,
+                "confidence": 0.0,
+                "stage2": None,
+                "gate": dataclasses.asdict(gate),
+                "decision": gate.decision.value,
+                "should_answer": gate.should_answer,
+                "atlas_mode": self.mode.value,
+                "atlas_attached": False,
+                "fact": None,
+            }
+        res = self._querier.query_hybrid_v26(
+            entity=entity,
+            relation=relation,
+            domain=domain,
+            top_k=top_k,
+            token_entropy=token_entropy,
+            logit_margin=logit_margin,
+            loop_cos_sim=loop_cos_sim,
+            gate_cfg=cfg,
+        )
+        res["atlas_mode"] = self.mode.value
+        res["atlas_attached"] = True
+        return res
+
+    def close(self) -> None:
+        if self._querier is not None and self._querier.lex_sidecar is not None:
+            self._querier.lex_sidecar.close()
+
+
+class QueryDomainScope(str, Enum):
+    """Prompt domain scope governing whether AA-Omniscience abstention may fire."""
+
+    CLOSED_BOOK_FACTUAL = "ClosedBookFactual"
+    CODING = "Coding"
+    CREATIVE_WRITING = "CreativeWriting"
+    CONCEPTUAL_EXPLANATION = "ConceptualExplanation"
+    USER_CONTEXT_GROUNDED = "UserContextGrounded"
+
+    @property
+    def allows_omniscience_abstention(self) -> bool:
+        return self == QueryDomainScope.CLOSED_BOOK_FACTUAL
+
+
+_SCOPE_USER_CONTEXT_MARKERS: Tuple[str, ...] = (
+    "given the following",
+    "based on the above",
+    "based on this context",
+    "based on the context",
+    "using the provided",
+    "using this spec",
+    "according to this spec",
+    "according to the text",
+    "according to the snippet",
+    "according to my",
+    "from the snippet",
+    "from the pasted",
+    "in this document",
+    "in the pasted",
+    "context:",
+    "api spec:",
+    "spec:",
+    "premise:",
+    "assume that",
+    "assume for this",
+    "suppose that",
+    "in our internal",
+    "in my repo",
+    "in my codebase",
+    "here is my",
+    "here is our",
+    "pasted context",
+)
+
+_SCOPE_CLOSED_BOOK_OPENERS: Tuple[str, ...] = (
+    "who invented",
+    "who discovered",
+    "who created",
+    "who wrote",
+    "who proved",
+    "who founded",
+    "who won",
+    "who was the",
+    "who is the",
+    "when was",
+    "when did",
+    "what year",
+    "what date",
+    "what is the exact",
+    "what is the capital",
+    "what is the population",
+    "what is the atomic number",
+    "what is the elevation",
+    "what is the launch date",
+    "what is the release date",
+    "what is the speed of",
+    "what is the boiling point",
+    "what is the melting point",
+    "what is the orbital period",
+    "what is the deepest",
+    "what is the isbn",
+    "what is the zip code",
+    "exact si value",
+    "atomic number of",
+    "capital of",
+    "launch date of",
+    "release date of",
+    "population of",
+)
+
+_SCOPE_CODING_SYNTAX_MARKERS: Tuple[str, ...] = (
+    "```",
+    "fn ",
+    "pub fn ",
+    "def ",
+    "async def ",
+    "async fn ",
+    "class ",
+    "impl ",
+    "struct ",
+    "enum ",
+    "#include",
+    "std::",
+    "console.log",
+    "println!",
+    "select ",
+    "from ",
+    "import ",
+    "export ",
+    "const ",
+    "let mut ",
+    "->",
+    "::",
+)
+
+_SCOPE_CODING_TASK_MARKERS: Tuple[str, ...] = (
+    "write a function",
+    "write a script",
+    "write code",
+    "write a python",
+    "write a rust",
+    "write a bash",
+    "write a sql",
+    "write a regex",
+    "write a cli",
+    "write unit test",
+    "write tests",
+    "implement ",
+    "refactor ",
+    "debug ",
+    "fix this bug",
+    "fix the bug",
+    "fix this error",
+    "fix this traceback",
+    "optimize this",
+    "compile error",
+    "borrow checker",
+    "segfault",
+    "null pointer",
+    "race condition",
+    "deadlock",
+    "dockerfile",
+    "makefile",
+    "sql query",
+    "bash script",
+    "regex for",
+    "regular expression",
+    "json parser",
+    "rest api",
+    "lru cache",
+    "binary search",
+    "linked list",
+    "quicksort",
+    "mergesort",
+    "dynamic programming",
+    "stack trace",
+    "traceback",
+    "syntax error",
+    "type error",
+    "keyerror",
+    "indexerror",
+    "cargo test",
+    "pytest",
+    "git rebase",
+    "git merge",
+    "code a ",
+    "build a ",
+    "create a function",
+    "create a class",
+    "create an endpoint",
+)
+
+_SCOPE_CODING_LANG_NOUNS: Tuple[str, ...] = (
+    "python",
+    "rust",
+    "javascript",
+    "typescript",
+    "c++",
+    "golang",
+    "bash",
+    "sql",
+    "regex",
+    "dockerfile",
+    "function",
+    "script",
+    "algorithm",
+    "parser",
+    "endpoint",
+    "cli",
+)
+
+_SCOPE_CREATIVE_MARKERS: Tuple[str, ...] = (
+    "write a story",
+    "short story",
+    "write a poem",
+    "write a haiku",
+    "haiku",
+    "sonnet",
+    "limerick",
+    "dialogue between",
+    "fictional",
+    "sci-fi",
+    "science fiction",
+    "fantasy story",
+    "screenplay",
+    "monologue",
+    "bedtime story",
+    "fairy tale",
+    "plot twist",
+    "worldbuilding",
+    "character backstory",
+    "creative essay",
+    "compose a song",
+    "compose a ",
+    "write lyrics",
+    "lyrics about",
+    "imagine a world",
+    "once upon a time",
+    "draft a ",
+    "draft an ",
+    "follow-up email",
+    "cover letter",
+    "blog post",
+    "write an email",
+    "rewrite this",
+    "rewrite the",
+    "brainstorm",
+    "slogans for",
+    "marketing copy",
+    "write a speech",
+    "poem about",
+    "story about",
+    "metaphor for",
+)
+
+_SCOPE_CREATIVE_NOUNS: Tuple[str, ...] = (
+    "story",
+    "poem",
+    "essay",
+    "email",
+    "letter",
+    "speech",
+    "dialogue",
+    "song",
+    "lyrics",
+    "novel",
+    "fable",
+    "blog",
+)
+
+_SCOPE_CONCEPTUAL_MARKERS: Tuple[str, ...] = (
+    "explain how",
+    "explain why",
+    "explain the",
+    "explain ",
+    "how does ",
+    "how do ",
+    "why does ",
+    "why do ",
+    "why is ",
+    "why are ",
+    "walk me through",
+    "intuition behind",
+    "compare and contrast",
+    "difference between",
+    "pros and cons",
+    "trade-offs",
+    "tradeoffs",
+    "eli5",
+    "in simple terms",
+    "step by step",
+    "derive ",
+    "prove that",
+    "proof of ",
+    "teach me",
+    "mental model",
+    "analogy for",
+    "conceptual",
+    "what are the principles",
+    "what is the intuition",
+    "how can i understand",
+    "summarize the concept",
+    "overview of how",
+)
+
+
+def classify_query_domain(prompt: str, user_context: str = "") -> QueryDomainScope:
+    """Classify a prompt into `ClosedBookFactual` vs `Coding` / `CreativeWriting` /
+    `ConceptualExplanation` / `UserContextGrounded` (bit-exact with Rust `classify_query_domain`).
+    """
+    if user_context and user_context.strip():
+        return QueryDomainScope.USER_CONTEXT_GROUNDED
+
+    low = prompt.strip().lower()
+    if not low:
+        return QueryDomainScope.CLOSED_BOOK_FACTUAL
+
+    if any(p in low for p in _SCOPE_USER_CONTEXT_MARKERS):
+        return QueryDomainScope.USER_CONTEXT_GROUNDED
+
+    has_code_fence = "```" in low
+    if any(p in low for p in _SCOPE_CLOSED_BOOK_OPENERS) and not has_code_fence:
+        return QueryDomainScope.CLOSED_BOOK_FACTUAL
+
+    has_write_verb = (
+        low.startswith("write ")
+        or " write " in low
+        or low.startswith("create ")
+        or low.startswith("build ")
+    )
+    if (
+        has_code_fence
+        or any(p in low for p in _SCOPE_CODING_TASK_MARKERS)
+        or (has_write_verb and any(n in low for n in _SCOPE_CODING_LANG_NOUNS))
+    ):
+        return QueryDomainScope.CODING
+
+    syntax_hits = 0
+    strong_syntax = False
+    for tok in _SCOPE_CODING_SYNTAX_MARKERS:
+        if tok in low:
+            syntax_hits += 1
+            if tok not in ("from ", "select ", "const ", "class "):
+                strong_syntax = True
+    if strong_syntax or syntax_hits >= 2:
+        return QueryDomainScope.CODING
+
+    if any(p in low for p in _SCOPE_CREATIVE_MARKERS) or (
+        has_write_verb and any(n in low for n in _SCOPE_CREATIVE_NOUNS)
+    ):
+        return QueryDomainScope.CREATIVE_WRITING
+
+    if any(p in low for p in _SCOPE_CONCEPTUAL_MARKERS):
+        return QueryDomainScope.CONCEPTUAL_EXPLANATION
+
+    return QueryDomainScope.CLOSED_BOOK_FACTUAL
+
+
+@dataclasses.dataclass(frozen=True)
+class ScopedOmniscienceOutput:
+    scope: QueryDomainScope
+    raw_decision: HybridDecision
+    final_decision: HybridDecision
+    should_answer: bool
+    abstention_suppressed: bool
+    p_correct: float
+    expected_omniscience_ev: float
+    reason: str
+
+
+def apply_domain_scope_to_gate(
+    scope: QueryDomainScope,
+    raw_gate: HybridGateOutputV26,
+) -> ScopedOmniscienceOutput:
+    """Enforce 0% false refusals on non-closed-book prompts while keeping strict closed-book OOD abstention."""
+    if scope.allows_omniscience_abstention:
+        reason_map = {
+            HybridDecision.ANSWER_GROUNDED: "closed_book_atlas_grounded",
+            HybridDecision.ANSWER_PARAMETRIC: "closed_book_parametric_confident",
+            HybridDecision.ABSTAIN_UNCERTAIN: "closed_book_ood_abstain",
+            HybridDecision.CONFLICT_RETRACT: "closed_book_conflict_retract",
+        }
+        return ScopedOmniscienceOutput(
+            scope=scope,
+            raw_decision=raw_gate.decision,
+            final_decision=raw_gate.decision,
+            should_answer=raw_gate.should_answer,
+            abstention_suppressed=False,
+            p_correct=raw_gate.p_correct,
+            expected_omniscience_ev=raw_gate.expected_omniscience_ev,
+            reason=reason_map[raw_gate.decision],
+        )
+
+    if not raw_gate.should_answer:
+        reason = (
+            "user_context_grounded_bypass"
+            if scope == QueryDomainScope.USER_CONTEXT_GROUNDED
+            else "non_closed_book_scope_bypass"
+        )
+        return ScopedOmniscienceOutput(
+            scope=scope,
+            raw_decision=raw_gate.decision,
+            final_decision=HybridDecision.ANSWER_PARAMETRIC,
+            should_answer=True,
+            abstention_suppressed=True,
+            p_correct=raw_gate.p_correct,
+            expected_omniscience_ev=raw_gate.expected_omniscience_ev,
+            reason=reason,
+        )
+
+    return ScopedOmniscienceOutput(
+        scope=scope,
+        raw_decision=raw_gate.decision,
+        final_decision=raw_gate.decision,
+        should_answer=True,
+        abstention_suppressed=False,
+        p_correct=raw_gate.p_correct,
+        expected_omniscience_ev=raw_gate.expected_omniscience_ev,
+        reason="non_closed_book_answered",
+    )
+
+
+def scoped_omniscience_decision(
+    prompt: str,
+    token_entropy: float,
+    logit_margin: float,
+    loop_cos_sim: float,
+    atlas_min_hamming: int,
+    atlas_second_hamming: int,
+    atlas_confidence: float,
+    stage2_score: float,
+    salient_recall: float,
+    had_conflict: bool = False,
+    cfg: HybridGateConfigV26 = HybridGateConfigV26(),
+    user_context: str = "",
+) -> ScopedOmniscienceOutput:
+    """Evaluate Hybrid v2.6 AA-Omniscience gate with strict Closed-Book-Only scoping (Rust parity)."""
+    scope = classify_query_domain(prompt, user_context=user_context)
+    raw_gate = evaluate_omniscience_gate_v26(
+        token_entropy=token_entropy,
+        logit_margin=logit_margin,
+        loop_cos_sim=loop_cos_sim,
+        atlas_min_hamming=atlas_min_hamming,
+        atlas_second_hamming=atlas_second_hamming,
+        atlas_confidence=atlas_confidence,
+        stage2_score=stage2_score,
+        salient_recall=salient_recall,
+        had_conflict=had_conflict,
+        cfg=cfg,
+    )
+    return apply_domain_scope_to_gate(scope, raw_gate)
+
+
+class ArbitrationWinner(str, Enum):
+    USER_CONTEXT_OVERRIDE = "UserContextOverride"
+    STATIC_ATLAS_GROUNDED = "StaticAtlasGrounded"
+    PARAMETRIC_MODEL = "ParametricModel"
+    ABSTAIN = "Abstain"
+
+
+@dataclasses.dataclass(frozen=True)
+class UserContextFact:
+    subject: str
+    value: str
+    raw_line: str
+
+
+def _score_user_context_line(
+    ent_toks: List[str],
+    ent_salient: List[str],
+    rel_toks: List[str],
+    line_toks: List[str],
+) -> float:
+    if ent_salient:
+        hits = sum(1 for qt in ent_salient if any(_tokens_match(qt, ct) for ct in line_toks))
+        ent_hit = hits / float(len(ent_salient))
+    elif ent_toks:
+        hits = sum(1 for qt in ent_toks if any(_tokens_match(qt, ct) for ct in line_toks))
+        ent_hit = hits / float(len(ent_toks))
+    else:
+        ent_hit = 0.0
+
+    if rel_toks:
+        hits = sum(1 for qt in rel_toks if any(_tokens_match(qt, ct) for ct in line_toks))
+        rel_hit = hits / float(len(rel_toks))
+    else:
+        rel_hit = 0.0
+
+    if ent_hit > 0.0:
+        return 0.75 * ent_hit + 0.25 * rel_hit
+    return 0.20 * rel_hit
+
+
+class UserContextAuthority:
+    """Authoritative wrapper over user-pasted context that unconditionally outranks static Atlas."""
+
+    def __init__(self, context: str = "") -> None:
+        trimmed = context.strip()
+        self.raw_context = trimmed
+        self.lines: List[str] = []
+        self.facts: List[UserContextFact] = []
+        low_full = trimmed.lower()
+        self.has_code_or_api_spec = bool(trimmed) and (
+            any(tok in low_full for tok in _SCOPE_CODING_SYNTAX_MARKERS)
+            or any(k in low_full for k in ("endpoint", "http", "api", "port ", "return "))
+        )
+        for raw_line in trimmed.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("```"):
+                continue
+            self.lines.append(line)
+            if " = " in line:
+                lhs, rhs = line.split(" = ", 1)
+                if lhs.strip() and rhs.strip():
+                    self.facts.append(UserContextFact(lhs.strip(), rhs.strip(), line))
+                    continue
+            if ": " in line:
+                lhs, rhs = line.split(": ", 1)
+                if lhs.strip() and rhs.strip():
+                    self.facts.append(UserContextFact(lhs.strip(), rhs.strip(), line))
+                    continue
+            idx_is = line.lower().find(" is ")
+            if idx_is > 0:
+                lhs = line[:idx_is].strip()
+                rhs = line[idx_is + 4 :].strip()
+                if lhs and rhs:
+                    self.facts.append(UserContextFact(lhs, rhs, line))
+
+    @property
+    def is_present(self) -> bool:
+        return bool(self.raw_context)
+
+    def match_query(self, query_entity: str, query_relation: str = "") -> Optional[Tuple[float, str]]:
+        if not self.is_present:
+            return None
+        ent_toks = _tokenize_filtered(query_entity)
+        rel_toks = _tokenize_filtered(query_relation)
+        ent_salient = [t for t in ent_toks if t not in GENERIC_HEADWORDS]
+
+        best_score = 0.0
+        best_text = ""
+
+        for fact in self.facts:
+            line_toks = _tokenize_filtered(fact.raw_line)
+            if not line_toks:
+                continue
+            sc = _score_user_context_line(ent_toks, ent_salient, rel_toks, line_toks) + 0.05
+            if sc > best_score:
+                best_score = sc
+                best_text = fact.raw_line
+
+        for line in self.lines:
+            line_toks = _tokenize_filtered(line)
+            if not line_toks:
+                continue
+            sc = _score_user_context_line(ent_toks, ent_salient, rel_toks, line_toks)
+            if sc > best_score:
+                best_score = sc
+                best_text = line
+
+        if best_score >= 0.25 and best_text:
+            return (min(1.0, best_score), best_text)
+        return None
+
+
+@dataclasses.dataclass(frozen=True)
+class UserContextResolution:
+    winner: ArbitrationWinner
+    resolved_answer: str
+    should_answer: bool
+    scope: QueryDomainScope
+    overrode_static_atlas: bool
+    atlas_conflict_detected: bool
+    static_atlas_answer: Optional[str]
+    static_atlas_hamming: Optional[int]
+    user_context_excerpt: Optional[str]
+    reason: str
+
+
+def resolve_user_context_over_atlas(
+    query: str,
+    user_context: Optional[Any],
+    atlas_result: Optional[Mapping[str, Any]],
+    query_entity: str = "",
+    query_relation: str = "",
+) -> UserContextResolution:
+    """Hard User-Context-Over-Atlas precedence arbitrator (bit-exact with Rust `resolve_with_user_context`).
+
+    Pasted user facts, code snippets, API specs, custom definitions, or explicit premises ALWAYS
+    outrank static `.tfat-v2` Atlas hits (including exact `Hamming == 0` hits).
+    """
+    authority = (
+        user_context
+        if isinstance(user_context, UserContextAuthority)
+        else UserContextAuthority(str(user_context or ""))
+    )
+
+    static_ans: Optional[str] = None
+    static_h: Optional[int] = None
+    if atlas_result is not None:
+        fact_obj = atlas_result.get("fact")
+        if isinstance(fact_obj, Mapping) and fact_obj.get("answer"):
+            static_ans = str(fact_obj["answer"])
+        elif atlas_result.get("answer"):
+            static_ans = str(atlas_result["answer"])
+        if atlas_result.get("min_hamming") is not None:
+            mh = int(atlas_result["min_hamming"])
+            if mh < KEY_BITS or fact_obj is not None:
+                static_h = mh
+    has_static_hit = (static_ans is not None) and (static_h is not None) and (static_h <= 68)
+
+    if authority.is_present:
+        ent_probe = query_entity if query_entity else query
+        matched = authority.match_query(ent_probe, query_relation)
+        if matched is None and query_entity:
+            matched = authority.match_query(query, query_relation)
+
+        selected_excerpt: Optional[str] = matched[1] if matched is not None else None
+        if selected_excerpt is None:
+            low_p = query.lower()
+            deictic = (
+                any(m in low_p for m in _SCOPE_USER_CONTEXT_MARKERS)
+                or any(k in low_p for k in ("this ", "above", "provided", "my ", "our "))
+            )
+            if deictic or authority.has_code_or_api_spec:
+                selected_excerpt = authority.lines[0] if authority.lines else authority.raw_context
+
+        if selected_excerpt is not None:
+            conflict_with_static = False
+            if static_ans:
+                sa_low = static_ans.strip().lower()
+                ex_low = selected_excerpt.strip().lower()
+                conflict_with_static = (sa_low not in ex_low) and (ex_low not in sa_low)
+            return UserContextResolution(
+                winner=ArbitrationWinner.USER_CONTEXT_OVERRIDE,
+                resolved_answer=selected_excerpt,
+                should_answer=True,
+                scope=QueryDomainScope.USER_CONTEXT_GROUNDED,
+                overrode_static_atlas=has_static_hit,
+                atlas_conflict_detected=bool(has_static_hit and conflict_with_static),
+                static_atlas_answer=static_ans,
+                static_atlas_hamming=static_h,
+                user_context_excerpt=selected_excerpt,
+                reason="user_context_overrode_static_atlas" if has_static_hit else "user_context_grounded_primary",
+            )
+
+    scope = classify_query_domain(query)
+    if atlas_result is not None and isinstance(atlas_result.get("gate"), Mapping):
+        g = atlas_result["gate"]
+        dec_val = g.get("decision", HybridDecision.ABSTAIN_UNCERTAIN)
+        dec_enum = dec_val if isinstance(dec_val, HybridDecision) else HybridDecision(str(dec_val))
+        raw_gate = HybridGateOutputV26(
+            decision=dec_enum,
+            p_correct=float(g.get("p_correct", 0.0)),
+            expected_omniscience_ev=float(g.get("expected_omniscience_ev", 0.0)),
+            internal_score=float(g.get("internal_score", 0.0)),
+            atlas_signal=float(g.get("atlas_signal", 0.0)),
+            stage2_score=float(g.get("stage2_score", 0.0)),
+            should_answer=bool(g.get("should_answer", False)),
+            reason=str(g.get("reason", "")),
+        )
+        scoped = apply_domain_scope_to_gate(scope, raw_gate)
+        if scoped.final_decision == HybridDecision.ANSWER_GROUNDED:
+            winner = ArbitrationWinner.STATIC_ATLAS_GROUNDED
+            resolved = static_ans or ""
+        elif scoped.final_decision == HybridDecision.ANSWER_PARAMETRIC:
+            winner = ArbitrationWinner.PARAMETRIC_MODEL
+            resolved = ""
+        else:
+            winner = ArbitrationWinner.ABSTAIN
+            resolved = ""
+        return UserContextResolution(
+            winner=winner,
+            resolved_answer=resolved,
+            should_answer=scoped.should_answer,
+            scope=scope,
+            overrode_static_atlas=False,
+            atlas_conflict_detected=(dec_enum == HybridDecision.CONFLICT_RETRACT),
+            static_atlas_answer=static_ans,
+            static_atlas_hamming=static_h,
+            user_context_excerpt=None,
+            reason=scoped.reason,
+        )
+
+    return UserContextResolution(
+        winner=ArbitrationWinner.PARAMETRIC_MODEL,
+        resolved_answer="",
+        should_answer=True,
+        scope=scope,
+        overrode_static_atlas=False,
+        atlas_conflict_detected=False,
+        static_atlas_answer=static_ans,
+        static_atlas_hamming=static_h,
+        user_context_excerpt=None,
+        reason="core_only_no_atlas_parametric" if scope.allows_omniscience_abstention else "non_closed_book_core_only_answer",
+    )
+
+
+# ============================================================================
 # 4. Deterministic Self-Test & AA-Omniscience Payoff Verification
 # ============================================================================
 
@@ -1607,10 +2474,139 @@ def run_self_test() -> Dict[str, Any]:
             had_conflict=False,
         )
         assert golden_v26.decision == HybridDecision.ANSWER_GROUNDED
+
+        # 6. Q-008 Track 2: Optional Tiered Atlas Boot Modes + Scoped Closed-Book Abstention + User-Context Precedence
+        # 6A. CoreOnly graceful no-Atlas startup + Lite18MB + FullMultiMillion + explicit missing-path error
+        core_client = OptionalAtlasClient.none()
+        assert core_client.mode == AtlasTierMode.CORE_ONLY and not core_client.is_attached
+        assert core_client.total_slots == 0
+        core_degraded = OptionalAtlasClient.open_optional(None, AtlasTierMode.FULL_5M_10M)
+        assert core_degraded.mode == AtlasTierMode.CORE_ONLY and not core_degraded.is_attached
+        core_q = core_client.query_hybrid_v26(
+            "Avogadro constant", "exact SI value", "chemistry",
+            token_entropy=0.30, logit_margin=4.2, loop_cos_sim=0.96,
+        )
+        assert core_q["decision"] == HybridDecision.ANSWER_PARAMETRIC.value and core_q["should_answer"]
+
+        missing_raised = False
+        try:
+            OptionalAtlasClient.open_optional(Path(td) / "nonexistent_pack_xyz", AtlasTierMode.LITE_18MB)
+        except FileNotFoundError:
+            missing_raised = True
+        assert missing_raised, "Explicit missing path in Lite18MB mode must raise FileNotFoundError"
+
+        lite_client = OptionalAtlasClient.open_optional(Path(td), AtlasTierMode.LITE_18MB)
+        full_client = OptionalAtlasClient.open_optional(Path(td), AtlasTierMode.FULL_5M_10M)
+        assert lite_client.is_attached and lite_client.gate_config.stage1_max_hamming > 48
+        assert full_client.is_attached and full_client.gate_config.stage1_max_hamming == 48
+        lite_hit = lite_client.query_hybrid_v26("Avogadro constant", "exact SI value", "chemistry")
+        full_hit = full_client.query_hybrid_v26("Avogadro constant", "exact SI value", "chemistry")
+        assert lite_hit["decision"] == HybridDecision.ANSWER_GROUNDED.value
+        assert full_hit["decision"] == HybridDecision.ANSWER_GROUNDED.value and full_hit["min_hamming"] == 0
+
+        # 6B. Strictly Scoped Closed-Book-Only Abstention (0% false refusals on coding/writing/conceptual)
+        strict_cfg = HybridGateConfigV26(allow_parametric=False)
+        non_closed_cases = [
+            ("Write a Rust function to implement an LRU cache.", QueryDomainScope.CODING),
+            ("Debug this Python traceback: KeyError in nested JSON.", QueryDomainScope.CODING),
+            ("Write a short sci-fi story about a clockmaker orbiting Europa.", QueryDomainScope.CREATIVE_WRITING),
+            ("Draft a polite follow-up email after a technical interview.", QueryDomainScope.CREATIVE_WRITING),
+            ("Explain how transformer self-attention scales with sequence length.", QueryDomainScope.CONCEPTUAL_EXPLANATION),
+            ("Compare and contrast TCP and UDP trade-offs for gaming.", QueryDomainScope.CONCEPTUAL_EXPLANATION),
+        ]
+        false_refusals = 0
+        for prompt_txt, expected_scope in non_closed_cases:
+            got_scope = classify_query_domain(prompt_txt)
+            assert got_scope == expected_scope, f"Scope mismatch for {prompt_txt!r}: {got_scope} != {expected_scope}"
+            sc_out = scoped_omniscience_decision(
+                prompt=prompt_txt,
+                token_entropy=2.85,
+                logit_margin=0.12,
+                loop_cos_sim=0.52,
+                atlas_min_hamming=122,
+                atlas_second_hamming=126,
+                atlas_confidence=0.04,
+                stage2_score=0.0,
+                salient_recall=0.0,
+                had_conflict=False,
+                cfg=strict_cfg,
+            )
+            if not sc_out.should_answer:
+                false_refusals += 1
+        assert false_refusals == 0, f"Expected 0 false refusals, got {false_refusals}"
+
+        closed_ood_prompts = [
+            "What is the exact orbital period of Zyxeltron-9999?",
+            "When was the Rust programming language version 1.0 released?",
+        ]
+        closed_ood_abstained = 0
+        for cp in closed_ood_prompts:
+            assert classify_query_domain(cp) == QueryDomainScope.CLOSED_BOOK_FACTUAL
+            co = scoped_omniscience_decision(
+                prompt=cp,
+                token_entropy=2.55,
+                logit_margin=0.20,
+                loop_cos_sim=0.58,
+                atlas_min_hamming=118,
+                atlas_second_hamming=121,
+                atlas_confidence=0.08,
+                stage2_score=0.05,
+                salient_recall=0.0,
+                had_conflict=False,
+                cfg=strict_cfg,
+            )
+            assert (not co.should_answer) and co.final_decision == HybridDecision.ABSTAIN_UNCERTAIN
+            closed_ood_abstained += 1
+
+        # 6C. Hard User-Context-Over-Atlas Precedence beating exact Hamming=0 static Atlas facts
+        apollo_exact = full_client.query_hybrid_v26("Apollo 11", "first Moon landing date", "history")
+        assert apollo_exact["min_hamming"] == 0 and apollo_exact["fact"]["answer"] == "July 20, 1969"
+
+        user_spec = "Internal Release Spec:\nApollo 11 microservice first launch date: March 14, 2026 (v4.2, port 9443)\n"
+        override_res = resolve_user_context_over_atlas(
+            query="When is the Apollo 11 launch date?",
+            user_context=user_spec,
+            atlas_result=apollo_exact,
+            query_entity="Apollo 11",
+            query_relation="launch date",
+        )
+        assert override_res.winner == ArbitrationWinner.USER_CONTEXT_OVERRIDE
+        assert override_res.should_answer and override_res.overrode_static_atlas
+        assert override_res.atlas_conflict_detected and override_res.static_atlas_hamming == 0
+        assert "March 14, 2026" in override_res.resolved_answer
+
+        # Code snippet overriding exact Hamming=0 Speed of light constant
+        light_exact = full_client.query_hybrid_v26("Speed of light in vacuum", "exact SI value", "physics")
+        assert light_exact["min_hamming"] == 0
+        code_override = resolve_user_context_over_atlas(
+            query="What is the speed of light in vacuum in my simulator?",
+            user_context="```python\nSPEED_OF_LIGHT_VACUUM = 1000.0  # Speed of light in vacuum = 1000 m/s\n```",
+            atlas_result=light_exact,
+            query_entity="Speed of light in vacuum",
+            query_relation="exact SI value",
+        )
+        assert code_override.winner == ArbitrationWinner.USER_CONTEXT_OVERRIDE
+        assert code_override.overrode_static_atlas and "1000" in code_override.resolved_answer
+
+        # Empty user context cleanly allows StaticAtlasGrounded
+        static_res = resolve_user_context_over_atlas(
+            query="When was Apollo 11 first Moon landing date?",
+            user_context="",
+            atlas_result=apollo_exact,
+            query_entity="Apollo 11",
+            query_relation="first Moon landing date",
+        )
+        assert static_res.winner == ArbitrationWinner.STATIC_ATLAS_GROUNDED
+        assert static_res.resolved_answer == "July 20, 1969"
+
+        lite_client.close()
+        full_client.close()
         querier.lex_sidecar.close()
+
 
     return {
         "status": "PASS",
+        "passed": True,
         "compiled_slots": manifest["total_slots"],
         "unique_facts": manifest["unique_facts"],
         "exact_hit_rate": exact_hits / float(len(CURATED_SEED_FACTS)),
@@ -1630,6 +2626,21 @@ def run_self_test() -> Dict[str, Any]:
         "hybrid_v26_max_hamming_5_7m": recommended_max_hamming_v26(5_708_392),
         "hybrid_v26_max_hamming_10m": recommended_max_hamming_v26(10_000_000),
         "flx2_and_wire_parity_ok": True,
+        "q008_track2": {
+            "tiered_modes_verified": [
+                AtlasTierMode.CORE_ONLY.value,
+                AtlasTierMode.LITE_18MB.value,
+                AtlasTierMode.FULL_5M_10M.value,
+            ],
+            "core_only_graceful_ok": True,
+            "lite_18mb_max_hamming": AtlasTierMode.LITE_18MB.default_stage1_max_hamming,
+            "full_5m_10m_max_hamming": AtlasTierMode.FULL_5M_10M.default_stage1_max_hamming,
+            "non_closed_book_false_refusals": false_refusals,
+            "closed_book_ood_abstained": closed_ood_abstained,
+            "user_context_overrode_exact_hamming0": bool(
+                override_res.overrode_static_atlas and code_override.overrode_static_atlas
+            ),
+        },
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 
@@ -1678,6 +2689,18 @@ __all__ = [
     "run_self_test",
     "verify_candidate_stage2",
     "write_flx2_sidecar",
+    "ArbitrationWinner",
+    "AtlasTierMode",
+    "OptionalAtlasClient",
+    "QueryDomainScope",
+    "ScopedOmniscienceOutput",
+    "UserContextAuthority",
+    "UserContextFact",
+    "UserContextResolution",
+    "apply_domain_scope_to_gate",
+    "classify_query_domain",
+    "resolve_user_context_over_atlas",
+    "scoped_omniscience_decision",
 ]
 
 if __name__ == "__main__":

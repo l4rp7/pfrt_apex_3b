@@ -22,5 +22,6 @@ pub mod frontier_2026;
 pub mod loopmax;
 pub mod model_apex;
 pub mod pfrt_v2_io;
+pub mod server;
 pub mod simd_v2;
 pub mod tfat_atlas;

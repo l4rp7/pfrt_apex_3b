@@ -241,10 +241,37 @@ pfrt_apex_3b/
 │       ├── model_apex.rs                            # PfrtApexModel, Soft Thinking, Mature-V KV, TaH2, FT-LMH, Batch-8
 │       ├── loopmax.rs                               # LoopMax + Mature-V, Chain-Aware/LCB Bandit, L-PRM beam
 │       ├── frontier_2026.rs                         # DenseSteerVec (DSTR 12 KB), AntislopBacktracker, Kv4RlBlock
-│       └── main.rs                                  # 6-subcommand CLI binary
+│       ├── server.rs                                # Pure-std OpenAI HTTP/SSE --serve server (Q-009 loopback/Host/Origin security)
+│       └── main.rs                                  # 7-subcommand CLI binary (incl. --serve & core-1 --threads default)
+│   └── tests/binary_fuzz_tests.rs                   # 21 malformed .pfrt v2.5 & .tfat-v2 fuzz tests (0 panics / 0 OOB)
+├── packaging/
+│   ├── chat_template.jinja                          # Canonical ChatML + <think> + /no_think + OpenAI tools template
+│   ├── generation_config.json                       # Locked sampling defaults (T=0.6, top_p=0.95, think_budget=0.70)
+│   ├── Modelfile                                    # Canonical Ollama Modelfile with locked sampling parity
+│   └── format_parity_harness.py                     # 3-way template parity & 3-format numeric parity harness
+├── .github/workflows/release.yml                    # Portable cross-OS release CI (zero target-cpu=native) + SHA256SUMS
 └── tests/
-    └── e2e_verify_apex.py                           # 6-Gate (63-check) automated static, math, checkpoint, smoke, Rust, Q-006 & Q-007 QA suite
+    └── e2e_verify_apex.py                           # 6-Gate (70-check) automated static, math, checkpoint, smoke, Rust, Q-006/Q-007/Q-008 QA suite
 ```
+
+## Q-008 Core Runtime, Context & Day-1 Usability Gates (Verified)
+
+All Q-008 runtime, portability, context, hygiene, and packaging gates are implemented and verified (**70/70** E2E checks, **76/76** Pure-Rust release tests with `0` warnings under `rustc 1.63.0`, and **11/11** Chaos Red-Team Gates with `0` advisories):
+
+- **Pure-Rust OpenAI `--serve` Local Server (`rust/src/server.rs`, `main.rs`, `frontier_2026.rs`, `simd_v2.rs`):** Zero-dependency `std::net::TcpListener` HTTP/SSE server (`/v1/chat/completions`, `/v1/models`, `/health`, streaming SSE, strict `tool_calls` JSON, `<think>` separation, instant `/no_think`) with Q-009 security defaults baked in (`127.0.0.1` loopback-only bind, strict `Host`/`Origin` DNS-rebinding/CSRF rejection with `403`, zero wildcard CORS, `--unsafe-exec` disabled by default, automatic prior assistant `<think>` stripping, zero shared mutable request state). Includes `~70%` `ThinkingBudgetGuard`, `NgramLoopBreaker`, syntax-scoped `AntislopBacktracker` auto-bypass (zero corruption of code fences, JSON/`tool_calls`, `SEARCH/REPLACE` diffs, and verbatim quotes), `Kv4RlBlock` sink-preserving sliding eviction, runtime CPU dispatch (`is_x86_feature_detected!("avx2")` -> ARM64 NEON / portable scalar fallback, zero `SIGILL`), `default_worker_threads() = max(1, physical_cores - 1)`, and `<300 ms` cold-start (`38.58 ms` measured on smoke binary).
+- **Optional Tiered `.tfat-v2` Fact Atlas, User-Context Precedence & Chaos-Input Stability (`rust/src/tfat_atlas.rs`, `python/apex/fact_atlas_omniscience.py`, `python/apex/chaos_input_stability.py`):** Three clean startup modes (`CoreOnly` `~1.36 GB` graceful no-Atlas boot, `Lite18MB`, `FullMultiMillion` `5.5M–10M`), closed-book-only AA-Omniscience abstention (`0%` false refusals on coding, creative writing, and conceptual prompts), hard User-Context-Over-Atlas Precedence (pasted user code/APIs/premises unconditionally override even exact `Hamming=0` static Atlas hits), and a 5-class Chaos-Input Stress Suite (50 KB minified JS, giant Base64 blob, Unicode/Zalgo/emoji flood, zero-width injection, 32K repetitive logs) proving `0` NaN/Inf logits and automatic `K <= 2` fast-path bypass while preserving `K = 8` on hard math/logic prompts.
+- **8K–32K Long-Context Preservation, Agent/IFEval Hygiene & Bilingual Cold-Tail Gates (`python/apex/long_context_8k_32k.py`, `python/apex/agent_ifeval_hygiene.py`, `python/apex/antislop_suite_200.py`, Acc 1 P100 / Ckpt E / Ckpt F):** Multi-file codebase & NIAH preservation pass + pre-Checkpoint-F eval gate (blocks 2K-rotted checkpoints at `0.1333` while passing YaRN/`Kv4RlBlock` stability at 8K/16K/32K), compact 5-slice Agent/IFEval Hygiene + Safe-Shell (`13/13` destructive blocked, `10/10` dev commands passed) + Anti-Slopsquatting (`6/6` fabricated/typosquatted packages caught), noisy/typo/voice-dictation multi-turn suite, and 20-prompt multilingual zero-Chinese-token-leakage gate (`18/18` FT-LMH Cold INT4 tail leaks caught, `2/2` explicit CJK allowed).
+- **Locked Packaging, Malformed Binary Fuzzing & Portable Release CI (`packaging/`, `rust/tests/binary_fuzz_tests.rs`, `.github/workflows/release.yml`):** Canonical `chat_template.jinja`, `generation_config.json`, and Ollama `Modelfile` with 100% locked sampling parity (`temperature=0.6`, `top_p=0.95`, `top_k=40`, `repetition_penalty=1.05`, `max_new_tokens=4096`, `num_ctx=32768`, `think_budget_ratio=0.70`), `21` Rust malformed `.pfrt v2.5` & `.tfat-v2` header fuzz tests (`420` deterministic bit-flip/truncation mutations, `0` panics / `0` OOB reads), and portable cross-OS release CI (`ubuntu-latest`, `macos-14`, `macos-13`, `windows-latest`, zero `-C target-cpu=native`, `SHA256SUMS.txt`).
+
+### 3-Format Compatibility & Measured Parity Summary (`TinyApexSmokeConfig` Fixture)
+
+| Format | Runtime | Executed Depth (`Smoke`) | Analytical 3B Footprint | Logit Cosine vs HF Ref | Mean KL vs HF Ref | Top-1 Greedy Agree |
+| --- | --- | --- | --- | --- | --- | --- |
+| **HF `trust_remote_code` (BF16 Ref)** | PyTorch / JAX | Adaptive `K=3` | `8.42 GB` | `1.000000` | `0.000000` | `100.0%` |
+| **Native `.pfrt v2.5` (`BITCOS` + `DTR-1%`)** | `pfrt_apex_engine` (Rust) | Adaptive `K=3` | `1.18 GB` | `0.978654` | `0.021109` | `68.8%` |
+| **GGUF `Q4_K_M` Fallback (Static Depth)** | Ollama / `llama.cpp` | Static `K=1` | `2.61 GB` | `0.505981` | `0.475111` | `6.2%` |
+
+*Control (`GGUF Q4_K_M K=1` vs `HF BF16 K=1` single-pass): cosine `0.925478`, KL `0.072733`, top-1 `21.9%`. These parity measurements are taken directly on the deterministic `TinyApexSmokeConfig` fixture (`seed=42`, `B=2, T=16`) and are NOT downstream 3B LLM benchmark scores (downstream evaluations remain `PENDING / NOT YET EVALUATED` until post-training checkpoints complete).*
 
 ## Author, License & Verified Citations
 

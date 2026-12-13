@@ -143,3 +143,50 @@ Last Updated: 2026-12-13 16:10 IST
   * `python/apex/stage6_eval_scorecard.py`: Schema v3 (`pfrt-apex-eval-v3`) registers
     `vibecoder_gauntlet_50` + offline-only Kaggle aesthetic judge (`PENDING_NOT_EVALUATED` default).
 ================================================================================
+
+================================================================================
+Q-008 CORE RUNTIME, CONTEXT & DAY-1 USABILITY GATES (2026-12-13)
+================================================================================
+Status: CODE_VERIFIED_PIPELINE_EXEC_PENDING (70/70 E2E, 76/76 Rust release tests
+with 0 warnings under rustc 1.63.0, 11/11 Chaos Red-Team Gates with 0 advisories;
+Account 2 TPU v5e-8 Checkpoint B v3 untouched).
+- Track 1 (Pure-Rust --serve, Sampler Guards & CPU Portability):
+  * rust/src/server.rs: pure std::net::TcpListener OpenAI HTTP/SSE server
+    (/v1/models, /health, /v1/chat/completions streaming & non-streaming, tool_calls,
+    <think> separation, instant /no_think) with Q-009 defaults: strict 127.0.0.1 bind,
+    Host/Origin 403 validation (no wildcard CORS), --unsafe-exec off by default,
+    prior assistant <think> stripping, zero shared mutable request state.
+  * rust/src/frontier_2026.rs: syntax-scoped AntislopBacktracker bypass (code fences,
+    JSON/tool_calls, SEARCH/REPLACE diffs, verbatim quotes), ~70% ThinkingBudgetGuard,
+    NgramLoopBreaker, Kv4RlBlock sink-preserving sliding eviction.
+  * rust/src/simd_v2.rs & main.rs: runtime CPU feature dispatch (AVX2/FMA/BMI2 ->
+    ARM64 NEON / scalar fallback, zero SIGILL), default --threads = max(1, cores - 1),
+    <300 ms cold-start telemetry (38.58 ms smoke).
+- Track 2 (Optional Tiered Atlas, User-Context Precedence & Chaos-Input Stability):
+  * rust/src/tfat_atlas.rs & python/apex/fact_atlas_omniscience.py: CoreOnly (1.36 GB
+    graceful no-Atlas boot), Lite18MB (gate 55), FullMultiMillion (gate 48); closed-book
+    only AA-Omniscience abstention (0% false refusals on coding/writing/conceptual);
+    hard User-Context-Over-Atlas Precedence overriding exact Hamming=0 static hits.
+  * python/apex/chaos_input_stability.py: 5 adversarial workloads (50 KB minified JS,
+    49 KB Base64, Zalgo/emoji flood, zero-width injection, 32K repetitive logs) ->
+    0 NaN/Inf logits, K<=2 fast-path bypass, hard reasoning preserved at K=8.
+- Track 3 (8K-32K Long-Context, Agent/IFEval Hygiene & Bilingual Leakage):
+  * python/apex/long_context_8k_32k.py: 8K/16K/32K multi-file codebase & NIAH
+    preservation pass + pre-Checkpoint-F eval gate (oracle=1.0, 2K-rot=0.1333 blocked,
+    YaRN/Kv4RlBlock cosine >= 0.9941).
+  * python/apex/agent_ifeval_hygiene.py: 5 hygiene slices (JSON schema, tool_calls,
+    byte-exact SEARCH/REPLACE diffs, negative constraints, trivial /no_think), Safe-Shell
+    (13/13 destructive blocked, 10/10 benign passed), Anti-Slopsquatting (6/6 caught).
+  * python/apex/antislop_suite_200.py: noisy/typo/voice multi-turn suite + 20-prompt
+    multilingual zero-Chinese-token-leakage gate (18/18 FT-LMH cold-tail leaks caught).
+  * Wired cleanly into Acc 1 P100, Modal H100 Ckpt E ($25 kill-switch preserved), and
+    Acc 2 Ckpt F dry-run runners.
+- Track 4 (Format Parity, Locked Packaging, Binary Fuzzing & Release CI):
+  * packaging/{chat_template.jinja,generation_config.json,Modelfile,format_parity_harness.py}:
+    100% locked sampling parity + 3-format numeric parity (.pfrt v2.5 cos=0.9787 vs
+    HF BF16 K=3 ref; static-depth GGUF Q4_K_M K=1 cos=0.5060; K=1 control cos=0.9255).
+  * rust/src/pfrt_v2_io.rs + rust/tests/binary_fuzz_tests.rs: hardened bounds/overflow/DoS
+    parsing + 21 fuzz tests (420 bit-flip/truncation mutations, 0 panics / 0 OOB reads).
+  * .github/workflows/release.yml: portable cross-OS release builds (zero target-cpu=native)
+    + SHA256SUMS.txt.
+================================================================================

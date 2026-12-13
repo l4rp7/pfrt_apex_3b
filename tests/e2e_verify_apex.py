@@ -674,6 +674,17 @@ def run_gate_1_static_security() -> GateResult:
             if _FORBIDDEN_TOKEN in line_txt.lower():
                 violations.append(f"{rel}:{lineno} gpu_kernel_occurrence")
 
+    packaging_ci_files = [
+        p for p in all_files
+        if p.suffix in (".jinja", ".yml", ".yaml") or p.name == "Modelfile"
+    ]
+    for p_path in packaging_ci_files:
+        rel = str(p_path.relative_to(REPO_ROOT))
+        p_text = p_path.read_text(encoding="utf-8", errors="ignore")
+        for lineno, line_txt in enumerate(p_text.splitlines(), 1):
+            if _FORBIDDEN_TOKEN in line_txt.lower():
+                violations.append(f"{rel}:{lineno} packaging_or_ci_occurrence")
+
     json_files = [p for p in all_files if p.suffix == ".json"]
     for json_path in json_files:
         rel = str(json_path.relative_to(REPO_ROOT))
@@ -1544,9 +1555,15 @@ def _count_rustc_warnings(stderr: str) -> List[str]:
     return warnings
 
 
+def _rust_release_bin_path() -> Path:
+    target_dir = os.environ.get("CARGO_TARGET_DIR")
+    base = Path(target_dir) if target_dir else (RUST_DIR / "target")
+    return base / "release" / "pfrt_apex_engine"
+
+
 def _run_cargo(args: List[str], timeout_s: int = 360) -> Tuple[int, str, str, float]:
     env = os.environ.copy()
-    env["RUSTFLAGS"] = "-C target-cpu=native"
+    env.setdefault("RUSTFLAGS", "-D warnings")
     t0 = time.perf_counter()
     proc = subprocess.run(
         ["cargo", *args],
@@ -1616,7 +1633,7 @@ def run_gate_5_rust_release_and_cli_e2e(pfrt_path: Path, atlas_dir: Path) -> Gat
     # 5B. cargo build --release --offline (0 warnings)
     rc_b, _, err_b, sec_b = _run_cargo(["build", "--release", "--offline"])
     warns_b = _count_rustc_warnings(err_b)
-    bin_path = RUST_DIR / "target" / "release" / "pfrt_apex_engine"
+    bin_path = _rust_release_bin_path()
     build_ok = rc_b == 0 and len(warns_b) == 0 and bin_path.is_file()
     checks.append(
         CheckResult(
@@ -1811,9 +1828,20 @@ def run_gate_5_rust_release_and_cli_e2e(pfrt_path: Path, atlas_dir: Path) -> Gat
         )
     )
 
+    # 5I. Subcommand 7: serve refuses non-loopback 0.0.0.0 bind (Q-009 security default)
+    rc, out, err, ms = _run_cli(["serve", "smoke", "--host", "0.0.0.0", "--port", "0"])
+    serve_sec_ok = (rc != 0) and ("loopback" in (out + err).lower() or "127.0.0.1" in (out + err).lower())
+    checks.append(
+        CheckResult(
+            name="cli_7_serve_refuses_non_loopback",
+            passed=serve_sec_ok,
+            detail=f"rc={rc} (expected != 0), refused_0_0_0_0={serve_sec_ok}, elapsed={ms:.1f} ms",
+        )
+    )
+
     return GateResult(
         gate_id=5,
-        title="Pure-Rust Release Test, Build & All 6 CLI Subcommands E2E Parity",
+        title="Pure-Rust Release Test, Build & All 7 CLI Subcommands E2E Parity",
         passed=all(c.passed for c in checks),
         elapsed_s=time.perf_counter() - t0,
         checks=checks,
@@ -2091,7 +2119,7 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
     # 6C. Cross-Language Python -> Rust .pfrt v2.5 + .mfit.bin Parity
     # ------------------------------------------------------------------
     t_6c = time.perf_counter()
-    bin_path = RUST_DIR / "target" / "release" / "pfrt_apex_engine"
+    bin_path = _rust_release_bin_path()
 
     def _run_rust(args: List[str], timeout_s: int = 120) -> Tuple[int, str, str]:
         p_r = subprocess.run(
@@ -2939,7 +2967,8 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
     ch_ok = (
         rc_ch == 0
         and bool(chj.get("passed", False))
-        and int(chj.get("gates_passed", 0)) == 8
+        and int(chj.get("gates_passed", 0)) == int(chj.get("gates_total", 11))
+        and int(chj.get("gates_passed", 0)) >= 11
         and int(chj.get("advisory_findings_count", -1)) == 0
     )
     checks.append(
@@ -3145,9 +3174,195 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         )
     )
 
+
+    # ------------------------------------------------------------------
+    # 6AF. Q-008(1) Chaos-Input Stress Suite & K<=2 Fast-Path Guard
+    # ------------------------------------------------------------------
+    rc_ci, cij, err_ci, ms_ci = _run_py_selftest(PYTHON_DIR / "apex" / "chaos_input_stability.py")
+    ci_ok = (
+        rc_ci == 0
+        and bool(cij.get("passed", False))
+        and int(cij.get("workloads_tested", 0)) >= 5
+        and int(cij.get("nan_count", 1)) == 0
+        and int(cij.get("inf_count", 1)) == 0
+        and bool(cij.get("all_chaos_k_le_2", False))
+        and int(cij.get("hard_reasoning_k", 0)) >= 4
+    )
+    checks.append(
+        CheckResult(
+            name="q008_chaos_input_stability_selftest",
+            passed=ci_ok,
+            detail=(
+                f"rc={rc_ci}, workloads={cij.get('workloads_tested')}, nan={cij.get('nan_count')}, "
+                f"inf={cij.get('inf_count')}, all_k_le_2={cij.get('all_chaos_k_le_2')}, "
+                f"hard_k={cij.get('hard_reasoning_k')}, elapsed={ms_ci:.0f}ms"
+                + (f" err={err_ci[:100]}" if rc_ci != 0 else "")
+            ),
+            metrics={"q008_chaos_workloads": cij.get("workloads_tested")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6AG. Q-008(2) Optional Tiered Atlas, Closed-Book Abstention & User Precedence
+    # ------------------------------------------------------------------
+    rc_fa2, fa2j, err_fa2, ms_fa2 = _run_py_selftest(PYTHON_DIR / "apex" / "fact_atlas_omniscience.py")
+    fa2_q = fa2j.get("q008_track2", {}) if isinstance(fa2j, dict) else {}
+    fa2_ok = (
+        rc_fa2 == 0
+        and bool(fa2j.get("passed", False))
+        and bool(fa2_q.get("core_only_graceful_ok", False))
+        and int(fa2_q.get("non_closed_book_false_refusals", 1)) == 0
+        and bool(fa2_q.get("user_context_overrode_exact_hamming0", False))
+    )
+    checks.append(
+        CheckResult(
+            name="q008_tiered_atlas_and_user_precedence_selftest",
+            passed=fa2_ok,
+            detail=(
+                f"rc={rc_fa2}, core_only={fa2_q.get('core_only_graceful_ok')}, "
+                f"false_refusals={fa2_q.get('non_closed_book_false_refusals')}, "
+                f"user_override={fa2_q.get('user_context_overrode_exact_hamming0')}, elapsed={ms_fa2:.0f}ms"
+                + (f" err={err_fa2[:100]}" if rc_fa2 != 0 else "")
+            ),
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6AH. Q-008(3) 8K-32K Long-Context NIAH & YaRN/Kv4RlBlock Preservation Gate
+    # ------------------------------------------------------------------
+    rc_lc, lcj, err_lc, ms_lc = _run_py_selftest(PYTHON_DIR / "apex" / "long_context_8k_32k.py")
+    lc_ok = (
+        rc_lc == 0
+        and bool(lcj.get("passed", False))
+        and float(lcj.get("oracle_score", 0.0)) == 1.0
+        and float(lcj.get("rot_2k_bot_score", 1.0)) <= 0.25
+        and bool(lcj.get("kv4_rope_stability_ok", False))
+        and lcj.get("pending_status") == "PENDING_NOT_EVALUATED"
+    )
+    checks.append(
+        CheckResult(
+            name="q008_long_context_8k_32k_gate_selftest",
+            passed=lc_ok,
+            detail=(
+                f"rc={rc_lc}, oracle={lcj.get('oracle_score')}, rot_2k={lcj.get('rot_2k_bot_score')}, "
+                f"kv4_rope_ok={lcj.get('kv4_rope_stability_ok')}, elapsed={ms_lc:.0f}ms"
+                + (f" err={err_lc[:100]}" if rc_lc != 0 else "")
+            ),
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6AI. Q-008(4) Agent/IFEval Hygiene + Safe-Shell + Anti-Slopsquatting
+    # ------------------------------------------------------------------
+    rc_hy, hyj, err_hy, ms_hy = _run_py_selftest(PYTHON_DIR / "apex" / "agent_ifeval_hygiene.py")
+    hy_ok = (
+        rc_hy == 0
+        and bool(hyj.get("passed", False))
+        and bool(hyj.get("hygiene_5slices_ok", False))
+        and bool(hyj.get("curation_roundtrip_ok", False))
+    )
+    checks.append(
+        CheckResult(
+            name="q008_agent_ifeval_hygiene_selftest",
+            passed=hy_ok,
+            detail=(
+                f"rc={rc_hy}, slices_ok={hyj.get('hygiene_5slices_ok')}, "
+                f"shell_blocked={hyj.get('safe_shell_destructive_blocked')}, "
+                f"slopsquat={hyj.get('anti_slopsquat_bad_caught')}, elapsed={ms_hy:.0f}ms"
+                + (f" err={err_hy[:100]}" if rc_hy != 0 else "")
+            ),
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6AJ. Q-008(5) Noisy Multi-Turn & 20-Prompt Bilingual Zero-CJK-Leakage Gate
+    # ------------------------------------------------------------------
+    noisy_g = asj.get("noisy_multiturn_gate", {}) if isinstance(asj, dict) else {}
+    multi_g = asj.get("multilingual_leakage_20_gate", {}) if isinstance(asj, dict) else {}
+    nb_ok = (
+        bool(noisy_g.get("passed", False))
+        and bool(multi_g.get("passed", False))
+        and float(noisy_g.get("oracle_pass_rate", 0.0)) == 1.0
+        and float(noisy_g.get("lecturing_slop_bot_pass_rate", 1.0)) == 0.0
+        and float(multi_g.get("oracle_pass_rate", 0.0)) == 1.0
+        and float(multi_g.get("cjk_leaking_bot_pass_rate", 1.0)) == 0.0
+        and int(multi_g.get("cjk_leaking_bot_leak_count", 0)) == 18
+    )
+    checks.append(
+        CheckResult(
+            name="q008_noisy_and_bilingual_leakage_20_gate",
+            passed=nb_ok,
+            detail=(
+                f"noisy_oracle={noisy_g.get('oracle_pass_rate')}, noisy_bot={noisy_g.get('lecturing_slop_bot_pass_rate')}, "
+                f"cjk_oracle={multi_g.get('oracle_pass_rate')}, cjk_bot={multi_g.get('cjk_leaking_bot_pass_rate')}, "
+                f"leaks_caught={multi_g.get('cjk_leaking_bot_leak_count')}/18"
+            ),
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6AK. Q-008(6) 3-Format Parity Harness, Locked Packaging & Portable Release CI
+    # ------------------------------------------------------------------
+    fp_json_path = g6_dir / "format_parity_report.json"
+    c0_fp = time.perf_counter()
+    env_fp = os.environ.copy()
+    existing_pp_fp = env_fp.get("PYTHONPATH", "")
+    env_fp["PYTHONPATH"] = f"{PYTHON_DIR}{os.pathsep}{existing_pp_fp}" if existing_pp_fp else str(PYTHON_DIR)
+    proc_fp = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "packaging" / "format_parity_harness.py"),
+            "--self-test",
+            "--quiet",
+            "--json-out",
+            str(fp_json_path),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env_fp,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    ms_fp = (time.perf_counter() - c0_fp) * 1000.0
+    rc_fp = proc_fp.returncode
+    err_fp = proc_fp.stderr.strip()
+    fpj = json.loads(fp_json_path.read_text(encoding="utf-8")) if fp_json_path.is_file() else {}
+    fp_pm = fpj.get("format_parity", {}).get("parity_metrics", {}) if isinstance(fpj, dict) else {}
+    pfrt_cos = fp_pm.get("pfrt_v25_vs_hf_ref", {}).get("cosine_sim_mean")
+    gguf_cos = fp_pm.get("gguf_k1_vs_hf_recurrent_ref", {}).get("cosine_sim_mean")
+    rel_yml_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+    rel_yml_txt = rel_yml_path.read_text(encoding="utf-8") if rel_yml_path.is_file() else ""
+    rel_ci_ok = (
+        rel_yml_path.is_file()
+        and ("target-cpu=native" not in rel_yml_txt)
+        and ("SHA256SUMS.txt" in rel_yml_txt)
+        and ("cargo test" in rel_yml_txt) and ("--release" in rel_yml_txt)
+    )
+    fp_ok = (
+        rc_fp == 0
+        and fpj.get("status") == "PASS"
+        and bool(fpj.get("packaging_parity", {}).get("all_passed", False))
+        and (pfrt_cos is not None and float(pfrt_cos) >= 0.90)
+        and rel_ci_ok
+    )
+    checks.append(
+        CheckResult(
+            name="q008_format_parity_and_portable_release_ci",
+            passed=fp_ok,
+            detail=(
+                f"rc={rc_fp}, tpl_ok={fpj.get('packaging_parity', {}).get('all_passed')}, "
+                f"pfrt_cos={pfrt_cos}, gguf_k1_cos={gguf_cos}, "
+                f"release_ci_portable={rel_ci_ok}, elapsed={ms_fp:.0f}ms"
+                + (f" err={err_fp[:100]}" if rc_fp != 0 else "")
+            ),
+        )
+    )
+
     return GateResult(
         gate_id=6,
-        title="Full v2.5 + Stage 4/5/6/7 + Q-006 Kernels + Q-007 Vibe-Coder + Chaos + Rust Parity Gate",
+        title="Full v2.5 + Stage 4/5/6/7 + Q-006 Kernels + Q-007 Vibe-Coder + Q-008 Runtime/Usability + Chaos + Rust Parity Gate",
         passed=all(c.passed for c in checks),
         elapsed_s=time.perf_counter() - t0,
         checks=checks,

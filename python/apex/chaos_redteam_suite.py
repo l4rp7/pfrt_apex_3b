@@ -1190,6 +1190,195 @@ def gate_c8_pfrt_v25_export_and_audit(repo_root: Path) -> Dict[str, Any]:
     }
 
 
+
+
+# ============================================================================
+# Gate C9 — Q-008/Q-009 Pure-Rust --serve Security & Portable Release CI
+# ============================================================================
+
+
+def gate_c9_q008_serve_security_and_portability(repo_root: Path) -> Dict[str, Any]:
+    """Gate C9: Verify loopback-only --serve security defaults, runtime CPU dispatch, and portable CI."""
+    t0 = time.perf_counter()
+    server_rs = (repo_root / "rust" / "src" / "server.rs").read_text(encoding="utf-8")
+    simd_rs = (repo_root / "rust" / "src" / "simd_v2.rs").read_text(encoding="utf-8")
+    frontier_rs = (repo_root / "rust" / "src" / "frontier_2026.rs").read_text(encoding="utf-8")
+    workflow_yml = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    # 1. Loopback-only default bind + Host/Origin DNS-rebinding/CSRF guard + no wildcard CORS
+    loopback_default = '127.0.0.1' in server_rs and 'validate_bind_addr' in server_rs
+    host_origin_guard = 'validate_host_origin' in server_rs and '403 Forbidden' in server_rs
+    cors_push_lines = [
+        ln for ln in server_rs.splitlines()
+        if "Access-Control-Allow-Origin" in ln and not ln.strip().startswith(("//", "assert"))
+    ]
+    no_wildcard_cors = bool(cors_push_lines) and all('"*"' not in ln and ": *" not in ln for ln in cors_push_lines)
+    unsafe_exec_default_off = 'unsafe_exec: false' in server_rs and 'check_exec_allowed' in server_rs
+    think_strip_present = 'strip_prior_assistant_think_blocks' in server_rs
+
+    # 2. Scoped AntislopBacktracker + ThinkingBudgetGuard + Kv4RlBlock sliding eviction
+    scoped_antislop = 'BypassRegion' in frontier_rs and 'SearchReplaceDiff' in frontier_rs
+    think_budget_and_loop_breaker = 'ThinkingBudgetGuard' in frontier_rs and 'NgramLoopBreaker' in frontier_rs
+    kv4_sliding_eviction = 'evict_sliding_window' in frontier_rs and 'push_kv_sliding' in frontier_rs
+
+    # 3. Runtime CPU feature dispatch (eliminating SIGILL on non-AVX2 hosts)
+    runtime_cpu_dispatch = (
+        'is_x86_feature_detected!("avx2")' in simd_rs
+        and 'CpuSimdTier' in simd_rs
+        and 'NeonAarch64' in simd_rs
+        and 'ScalarPortable' in simd_rs
+    )
+
+    # 4. Portable GitHub Actions release workflow (zero -C target-cpu=native + SHA-256 checksums)
+    ci_no_native_trap = 'target-cpu=native' not in workflow_yml
+    ci_has_sha256 = 'SHA256SUMS.txt' in workflow_yml
+    ci_has_all_os = all(
+        tok in workflow_yml
+        for tok in ('ubuntu-latest', 'macos-14', 'windows-latest')
+    )
+
+    checks = {
+        "serve_loopback_only_bind_default": loopback_default,
+        "serve_host_origin_dns_rebinding_guard": host_origin_guard,
+        "serve_no_wildcard_cors": no_wildcard_cors,
+        "serve_unsafe_exec_disabled_by_default": unsafe_exec_default_off,
+        "serve_strips_prior_assistant_think_blocks": think_strip_present,
+        "antislop_scoped_bypass_present": scoped_antislop,
+        "thinking_budget_and_ngram_loop_breaker_present": think_budget_and_loop_breaker,
+        "kv4_sink_preserving_sliding_eviction_present": kv4_sliding_eviction,
+        "runtime_cpu_simd_dispatch_portable": runtime_cpu_dispatch,
+        "release_ci_no_target_cpu_native_trap": ci_no_native_trap,
+        "release_ci_sha256_and_cross_os_matrix": bool(ci_has_sha256 and ci_has_all_os),
+    }
+    return {
+        "gate": "C9",
+        "name": "Q-008/Q-009 Pure-Rust --serve Security & Portable Release CI",
+        "passed": all(checks.values()),
+        "checks": checks,
+        "metrics": {
+            "server_rs_lines": len(server_rs.splitlines()),
+            "workflow_lines": len(workflow_yml.splitlines()),
+            "ci_no_native_trap": ci_no_native_trap,
+        },
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+# ============================================================================
+# Gate C10 — Q-008 Chaos-Input Stability & Optional Atlas User-Context Precedence
+# ============================================================================
+
+
+def gate_c10_q008_chaos_input_and_atlas_precedence(repo_root: Path) -> Dict[str, Any]:
+    """Gate C10: 5 adversarial chaos inputs (0 NaN/Inf, K<=2 fast-path) + optional Atlas & User-Context override."""
+    t0 = time.perf_counter()
+    from apex.chaos_input_stability import run_self_test as run_chaos_input_self_test
+    from apex.fact_atlas_omniscience import run_self_test as run_atlas_self_test
+
+    ci_rep = run_chaos_input_self_test()
+    at_rep = run_atlas_self_test()
+    q2 = at_rep.get("q008_track2", {}) if isinstance(at_rep, dict) else {}
+
+    checks = {
+        "chaos_5_workloads_passed": bool(ci_rep.get("passed", False) and int(ci_rep.get("workloads_tested", 0)) >= 5),
+        "chaos_zero_nan_zero_inf_logits": bool(
+            int(ci_rep.get("nan_count", 1)) == 0
+            and int(ci_rep.get("inf_count", 1)) == 0
+            and bool(ci_rep.get("all_logits_finite", False))
+        ),
+        "chaos_k_le_2_fastpath_prevents_latency_collapse": bool(
+            ci_rep.get("all_chaos_k_le_2", False) and ci_rep.get("latency_collapse_prevented", False)
+        ),
+        "hard_reasoning_still_uses_deep_k_ge_4": int(ci_rep.get("hard_reasoning_k", 0)) >= 4,
+        "atlas_core_only_graceful_no_atlas_boot": bool(q2.get("core_only_graceful_ok", False)),
+        "atlas_zero_false_refusals_non_closed_book": int(q2.get("non_closed_book_false_refusals", 1)) == 0,
+        "atlas_user_context_overrides_exact_hamming0": bool(q2.get("user_context_overrode_exact_hamming0", False)),
+    }
+    return {
+        "gate": "C10",
+        "name": "Q-008 Chaos-Input Stability & Tiered Atlas User Precedence",
+        "passed": all(checks.values()),
+        "checks": checks,
+        "metrics": {
+            "chaos_workloads": ci_rep.get("workloads_tested"),
+            "chaos_nan_count": ci_rep.get("nan_count"),
+            "chaos_inf_count": ci_rep.get("inf_count"),
+            "hard_reasoning_k": ci_rep.get("hard_reasoning_k"),
+            "atlas_non_closed_book_false_refusals": q2.get("non_closed_book_false_refusals"),
+        },
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+# ============================================================================
+# Gate C11 — Q-008 Long-Context 8K-32K, Agent Hygiene, Bilingual Leakage & 3-Format Parity
+# ============================================================================
+
+
+def gate_c11_q008_long_context_hygiene_and_parity(repo_root: Path) -> Dict[str, Any]:
+    """Gate C11: 8K-32K rot blocking, safe-shell/anti-slopsquat, zero CJK cold-tail leakage, 3-format parity."""
+    t0 = time.perf_counter()
+    from apex.agent_ifeval_hygiene import run_self_test as run_hygiene_self_test
+    from apex.antislop_suite_200 import run_self_test as run_antislop_self_test
+    from apex.long_context_8k_32k import run_self_test as run_lc_self_test
+
+    lc = run_lc_self_test()
+    hyg = run_hygiene_self_test()
+    anti = run_antislop_self_test()
+    noisy_gate = anti.get("noisy_multiturn_gate", {}) if isinstance(anti, dict) else {}
+    multi_gate = anti.get("multilingual_leakage_20_gate", {}) if isinstance(anti, dict) else {}
+
+    parity_mod = _load_file_module("_chaos_q008_parity", repo_root / "packaging" / "format_parity_harness.py")
+    parity_rep = parity_mod.run_self_test(quiet=True)
+
+    checks = {
+        "long_context_8k_32k_blocks_2k_rot": bool(
+            lc.get("passed", False)
+            and float(lc.get("oracle_score", 0.0)) == 1.0
+            and float(lc.get("rot_2k_bot_score", 1.0)) <= 0.25
+            and bool(lc.get("kv4_rope_stability_ok", False))
+        ),
+        "agent_hygiene_5slices_safe_shell_and_anti_slopsquat": bool(
+            hyg.get("passed", False)
+            and bool(hyg.get("hygiene_5slices_ok", False))
+            and bool(hyg.get("curation_roundtrip_ok", False))
+        ),
+        "noisy_multiturn_and_20prompt_cjk_leakage_gate": bool(
+            noisy_gate.get("passed", False)
+            and multi_gate.get("passed", False)
+            and float(multi_gate.get("oracle_pass_rate", 0.0)) == 1.0
+            and float(multi_gate.get("cjk_leaking_bot_pass_rate", 1.0)) == 0.0
+            and int(multi_gate.get("cjk_leaking_bot_leak_count", 0)) == 18
+        ),
+        "format_parity_locked_templates_and_3format_delta": bool(
+            parity_rep.get("status") == "PASS"
+            and bool(parity_rep.get("packaging_parity", {}).get("all_passed", False))
+            and float(
+                parity_rep.get("format_parity", {})
+                .get("parity_metrics", {})
+                .get("pfrt_v25_vs_hf_ref", {})
+                .get("cosine_sim_mean", 0.0)
+            )
+            >= 0.90
+        ),
+    }
+    return {
+        "gate": "C11",
+        "name": "Q-008 Long-Context 8K-32K, Agent Hygiene, Bilingual Leakage & 3-Format Parity",
+        "passed": all(checks.values()),
+        "checks": checks,
+        "metrics": {
+            "lc_oracle": lc.get("oracle_score"),
+            "lc_rot_2k_score": lc.get("rot_2k_bot_score"),
+            "safe_shell_blocked": hyg.get("safe_shell_destructive_blocked"),
+            "anti_slopsquat_caught": hyg.get("anti_slopsquat_bad_caught"),
+            "cjk_non_cjk_leaks_caught": multi_gate.get("cjk_leaking_bot_leak_count"),
+            "pfrt_v25_cosine": parity_rep.get("format_parity", {}).get("parity_metrics", {}).get("pfrt_v25_vs_hf_ref", {}).get("cosine_sim_mean"),
+        },
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
 # ============================================================================
 # Non-Gating Wave 2 Cross-File Residual Findings (Read-Only Telemetry)
 # ============================================================================
@@ -1291,6 +1480,9 @@ def run_chaos_redteam_suite(repo_root: Optional[Path] = None) -> Dict[str, Any]:
         gate_c6_hybrid_v26_tfat_flx2_atlas,
         gate_c7_stage6_scorecard_and_blind_judge,
         gate_c8_pfrt_v25_export_and_audit,
+        gate_c9_q008_serve_security_and_portability,
+        gate_c10_q008_chaos_input_and_atlas_precedence,
+        gate_c11_q008_long_context_hygiene_and_parity,
     )
 
     gate_results: List[Dict[str, Any]] = []
@@ -1362,6 +1554,9 @@ __all__ = [
     "gate_c6_hybrid_v26_tfat_flx2_atlas",
     "gate_c7_stage6_scorecard_and_blind_judge",
     "gate_c8_pfrt_v25_export_and_audit",
+    "gate_c9_q008_serve_security_and_portability",
+    "gate_c10_q008_chaos_input_and_atlas_precedence",
+    "gate_c11_q008_long_context_hygiene_and_parity",
     "run_chaos_redteam_suite",
 ]
 

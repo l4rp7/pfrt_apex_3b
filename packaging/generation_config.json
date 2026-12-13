@@ -1,0 +1,71 @@
+{
+  "_from_model_config": false,
+  "model_id": "PFR-T-Apex-3B",
+  "arch": "pfrt_apex_v2",
+  "format_version": "2.5",
+  "maintainer": "l4rp7",
+  "chat_template_path": "packaging/chat_template.jinja",
+  "bos_token_id": 166100,
+  "eos_token_id": [
+    166101
+  ],
+  "pad_token_id": 166101,
+  "do_sample": true,
+  "temperature": 0.6,
+  "top_p": 0.95,
+  "top_k": 40,
+  "repetition_penalty": 1.05,
+  "max_new_tokens": 4096,
+  "num_ctx": 32768,
+  "max_position_embeddings": 524288,
+  "enable_thinking": true,
+  "think_budget_ratio": 0.70,
+  "think_open_token": "<think>",
+  "think_close_token": "</think>",
+  "no_think_directive": "/no_think",
+  "stop_strings": [
+    "<|im_end|>",
+    "</tool_call>",
+    "<|endoftext|>"
+  ],
+  "profiles": {
+    "think": {
+      "do_sample": true,
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": 40,
+      "repetition_penalty": 1.05,
+      "max_new_tokens": 4096,
+      "enable_thinking": true,
+      "think_budget_ratio": 0.70,
+      "stop_strings": [
+        "<|im_end|>",
+        "</tool_call>",
+        "<|endoftext|>"
+      ]
+    },
+    "no_think": {
+      "do_sample": true,
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "top_k": 40,
+      "repetition_penalty": 1.05,
+      "max_new_tokens": 4096,
+      "enable_thinking": false,
+      "think_budget_ratio": 0.0,
+      "assistant_prefill": "<think>\n\n</think>\n",
+      "stop_strings": [
+        "<|im_end|>",
+        "</tool_call>",
+        "<|endoftext|>"
+      ]
+    }
+  },
+  "pfrt_apex_runtime": {
+    "num_loops_base": 2,
+    "max_loops": 16,
+    "ft_lmh_entropy_threshold": 0.65,
+    "infiloop_anchor_beta": 0.08,
+    "dtr_salient_fraction": 0.01
+  }
+}

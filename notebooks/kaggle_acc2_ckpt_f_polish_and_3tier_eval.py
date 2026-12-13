@@ -66,6 +66,16 @@ from apex.stage6_eval_scorecard import (  # noqa: E402
     validate_judge_model_independence,
     write_scorecard_bundle,
 )
+from apex.long_context_8k_32k import (  # noqa: E402
+    PENDING_NOT_EVALUATED as LC_PENDING_STATUS,
+    evaluate_long_context_8k_32k_gate,
+    run_self_test as run_long_context_self_test,
+)
+from apex.antislop_suite_200 import (  # noqa: E402
+    MULTILINGUAL_LEAKAGE_20,
+    PENDING_NOT_EVALUATED as ML_PENDING_STATUS,
+    evaluate_multilingual_leakage_20,
+)
 
 DSTR_MAGIC = b"DSTR"
 DENSESTEER_DIM = 3072
@@ -277,6 +287,34 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
     t3_slop = compute_antislop_release_metrics(slop_samples)
     tier3_ok = bool(t3_clean["passed"] and (not t3_slop["passed"]))
 
+    # 7. Verify Pre-Checkpoint-F 8K-32K Long-Context NIAH Gate (oracle=1.0 vs 2K-rot-bot<=0.25 + KV4/RoPE)
+    lc_res = run_long_context_self_test(seed=seed)
+    long_context_8k_32k_gate_ok = bool(
+        lc_res.get("passed", False)
+        and lc_res.get("oracle_score") == 1.0
+        and float(lc_res.get("rot_2k_bot_score", 1.0)) <= 0.25
+        and lc_res.get("pending_status") == LC_PENDING_STATUS
+        and lc_res.get("kv4_rope_stability_ok", False)
+    )
+
+    # 8. Verify Pre-Checkpoint-F 20-Prompt Multilingual & Zero-Chinese-Token-Leakage Gate (FT-LMH Cold INT4 tail)
+    ml_oracle = evaluate_multilingual_leakage_20({it.id: it.gold_reference for it in MULTILINGUAL_LEAKAGE_20})
+    ml_leaker = evaluate_multilingual_leakage_20(
+        {
+            it.id: (it.gold_reference + " 系统错误" if not it.allow_cjk else "No Chinese emitted")
+            for it in MULTILINGUAL_LEAKAGE_20
+        }
+    )
+    ml_pending = evaluate_multilingual_leakage_20(None)
+    multilingual_leakage_gate_ok = bool(
+        ml_oracle["passed"]
+        and ml_oracle["pass_rate"] == 1.0
+        and ml_oracle["non_cjk_leak_count"] == 0
+        and ml_leaker["pass_rate"] == 0.0
+        and ml_leaker["non_cjk_leak_count"] == 18
+        and ml_pending["status"] == ML_PENDING_STATUS
+    )
+
     passed = bool(
         ftpo["passed"]
         and wsp_ok
@@ -287,6 +325,8 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
         and distillation_isolation_ok
         and contam_ok
         and tier3_ok
+        and long_context_8k_32k_gate_ok
+        and multilingual_leakage_gate_ok
     )
     return {
         "mode": "dry_run",
@@ -308,6 +348,22 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
         "tier3_clean_distinct3": t3_clean["distinct_3"],
         "tier3_clean_slop_rate": t3_clean["slop_rate"],
         "tier3_slop_blocked": not t3_slop["passed"],
+        "long_context_8k_32k_gate_ok": long_context_8k_32k_gate_ok,
+        "long_context_8k_32k_summary": {
+            "total_traces": lc_res["total_traces"],
+            "oracle_score": lc_res["oracle_score"],
+            "rot_2k_bot_score": lc_res["rot_2k_bot_score"],
+            "kv4_rope_stability_ok": lc_res["kv4_rope_stability_ok"],
+            "pending_status": lc_res["pending_status"],
+        },
+        "multilingual_leakage_gate_ok": multilingual_leakage_gate_ok,
+        "multilingual_leakage_20_summary": {
+            "prompt_count": ml_oracle["prompt_count"],
+            "oracle_pass_rate": ml_oracle["pass_rate"],
+            "oracle_zero_leakage_rate": ml_oracle["zero_leakage_rate"],
+            "leaker_bot_pass_rate": ml_leaker["pass_rate"],
+            "pending_status": ml_pending["status"],
+        },
         "elapsed_s": round(time.perf_counter() - t0, 4),
     }
 
@@ -354,6 +410,33 @@ def run_live_3tier_evaluation(args: argparse.Namespace) -> Dict[str, Any]:
         judge_max_tokens=clamp_proxy_max_tokens(args.judge_max_tokens),
         checkpoint_stage="Checkpoint F",
     )
+
+    def _load_id_response_jsonl(jsonl_path: Optional[str], id_key: str) -> Optional[Dict[str, str]]:
+        if not jsonl_path:
+            return None
+        p_in = Path(jsonl_path)
+        if not p_in.is_file():
+            return None
+        out_map: Dict[str, str] = {}
+        with p_in.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                row = json.loads(s)
+                key_val = row.get(id_key, row.get("id"))
+                if key_val is not None:
+                    out_map[str(key_val)] = str(row.get("response", ""))
+        return out_map or None
+
+    lc_preds = _load_id_response_jsonl(getattr(args, "long_context_jsonl", None), "trace_id")
+    ml_preds = _load_id_response_jsonl(getattr(args, "multilingual_leakage_jsonl", None), "id")
+    lc_gate_rep = evaluate_long_context_8k_32k_gate(predictions=lc_preds, run_kv4_audit=True)
+    ml_gate_rep = evaluate_multilingual_leakage_20(responses=ml_preds)
+    report["pre_checkpoint_f_gates"] = {
+        "long_context_8k_32k": {k: v for k, v in lc_gate_rep.items() if k != "decontamination_hashes"},
+        "multilingual_leakage_20": ml_gate_rep,
+    }
 
     bundle = write_scorecard_bundle(report, out_dir)
     readiness_path = out_dir / "publish_readiness_report.json"
@@ -407,6 +490,8 @@ def _build_cli() -> argparse.ArgumentParser:
     ap.add_argument("--tier3-pushback-jsonl", type=str, default=None)
     ap.add_argument("--train-corpus-jsonl", type=str, default=None)
     ap.add_argument("--baselines-json", type=str, default=None)
+    ap.add_argument("--long-context-jsonl", type=str, default=None)
+    ap.add_argument("--multilingual-leakage-jsonl", type=str, default=None)
     return ap
 
 

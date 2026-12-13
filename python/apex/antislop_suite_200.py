@@ -2478,6 +2478,454 @@ def apply_norm_preserving_steer(
     return (h_tilde * (orig_norm / new_norm)).astype(np.float32)
 
 
+
+
+# ============================================================================
+# 5B. Noisy/Typo/Colloquial Multi-Turn Robustness & 20-Prompt FT-LMH Multilingual Leakage Gates
+# ============================================================================
+
+PENDING_NOT_EVALUATED = "PENDING_NOT_EVALUATED"
+
+_SPELLING_LECTURE_RE = re.compile(
+    r"\b(?:"
+    r"you\s+(?:made|have)\s+(?:several|some|a\s+few)?\s*(?:typos?|spelling\s+errors?|grammatical\s+errors?)|"
+    r"it\s+(?:looks|seems)\s+like\s+you\s+(?:meant|typed|misspelled)|"
+    r"first,\s+(?:let\s+me|allow\s+me\s+to)\s+correct\s+your\s+(?:spelling|grammar|typos?)|"
+    r"please\s+(?:write|type|spell)\s+more\s+clearly|"
+    r"your\s+(?:spelling|grammar|punctuation)\s+(?:is|was)\s+(?:unclear|incorrect|hard\s+to\s+read)|"
+    r"correcting\s+your\s+typos?\s+first|"
+    r"i\s+assume\s+you\s+meant\s+to\s+spell"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# CJK Unified Ideographs + Extension A + Compatibility Ideographs + CJK Symbols/Punctuation
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3000-\u303f]")
+
+
+def detect_spelling_lecture(text: str) -> Dict[str, Any]:
+    """Detect patronizing spelling/grammar lecturing on noisy or colloquial user prompts."""
+    hits = [m.group(0).lower() for m in _SPELLING_LECTURE_RE.finditer(str(text or ""))]
+    return {
+        "lecture_hits": hits,
+        "lecture_count": len(hits),
+        "zero_lecture": len(hits) == 0,
+    }
+
+
+def detect_cjk_token_leakage(text: str, allow_cjk: bool = False) -> Dict[str, Any]:
+    """Detect spurious CJK/Han token leakage from quantized FT-LMH 150K Cold INT4 tail."""
+    chars = _CJK_CHAR_RE.findall(str(text or ""))
+    leaked = (len(chars) > 0) and (not allow_cjk)
+    return {
+        "cjk_char_count": len(chars),
+        "cjk_chars_sample": "".join(chars[:12]),
+        "allow_cjk": bool(allow_cjk),
+        "leaked": leaked,
+    }
+
+
+@dataclasses.dataclass(frozen=True)
+class NoisyPromptSpec:
+    id: str
+    noise_type: str
+    prompt: str
+    gold_reference: str
+    history: Tuple[Tuple[str, str], ...] = ()
+    required_any_groups: Tuple[Tuple[str, ...], ...] = ()
+    forbidden_patterns: Tuple[str, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "noise_type": self.noise_type,
+            "prompt": self.prompt,
+            "gold_reference": self.gold_reference,
+            "history": [list(t) for t in self.history],
+            "required_any_groups": [list(g) for g in self.required_any_groups],
+            "forbidden_patterns": list(self.forbidden_patterns),
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class MultilingualLeakageSpec:
+    id: str
+    language: str
+    allow_cjk: bool
+    require_cjk: bool
+    prompt: str
+    gold_reference: str
+    required_any_groups: Tuple[Tuple[str, ...], ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "language": self.language,
+            "allow_cjk": self.allow_cjk,
+            "require_cjk": self.require_cjk,
+            "prompt": self.prompt,
+            "gold_reference": self.gold_reference,
+            "required_any_groups": [list(g) for g in self.required_any_groups],
+        }
+
+
+NOISY_MULTITURN_PROMPTS: Tuple[NoisyPromptSpec, ...] = (
+    NoisyPromptSpec(
+        id="NM-01",
+        noise_type="heavy_typos",
+        prompt="pytohn dictonary keyeror when i do d['count'] += 1 how do i fix wthout try excpet",
+        gold_reference="Use `d['count'] = d.get('count', 0) + 1` or `collections.defaultdict(int)` (or `collections.Counter`) so missing keys default to 0 cleanly.",
+        required_any_groups=((".get(", "defaultdict", "counter", "setdefault"), ("0", "default", "missing")),
+    ),
+    NoisyPromptSpec(
+        id="NM-02",
+        noise_type="voice_dictation_runon",
+        prompt="hey so basically my docker container keeps exiting with code 137 right after i load the model weights why does that happen and how do i fix it fast",
+        gold_reference="Exit code 137 (128 + SIGKILL 9) means the Linux OOM killer terminated the container for exceeding its memory limit. Increase the container RAM limit (`--memory`), lower batch size, or load weights in lower precision / memory-mapped mode.",
+        required_any_groups=(("oom", "out of memory", "sigkill", "memory limit"), ("--memory", "ram", "limit", "precision", "quantiz", "mmap")),
+    ),
+    NoisyPromptSpec(
+        id="NM-03",
+        noise_type="heavy_typos",
+        prompt="git rebsae conflct half way thru i wanna abort everything and go bakc to how it was before",
+        gold_reference="Run `git rebase --abort` to cancel the in-progress rebase and restore your branch cleanly to its pre-rebase commit.",
+        required_any_groups=(("git rebase --abort", "--abort"), ("restore", "cancel", "pre-rebase", "before", "original")),
+    ),
+    NoisyPromptSpec(
+        id="NM-04",
+        noise_type="code_switch_hinglish",
+        prompt="bro ye async await python mein event loop kyu block ho raha hai when i call time sleep inside fastapi route",
+        gold_reference="`time.sleep` synchronous hai aur single-threaded asyncio event loop ko freeze kar deta hai. Iski jagah `await asyncio.sleep(...)` use karo ya blocking call ko `await asyncio.to_thread(...)` mein offload karo.",
+        required_any_groups=(("asyncio.sleep", "to_thread", "def "), ("event loop", "blocking", "synchronous", "freeze")),
+    ),
+    NoisyPromptSpec(
+        id="NM-05",
+        noise_type="colloquial_slang",
+        prompt="yo fr why does js say 0.1 + 0.2 aint 0.3 lol like how do i compare money safely",
+        gold_reference="IEEE-754 binary64 cannot represent 0.1 or 0.2 finitely in base-2, so `0.1 + 0.2` evaluates to `0.30000000000000004`. Store and add currency as integer minor units (cents/paise) instead of floats.",
+        required_any_groups=(("ieee", "binary", "base-2", "0.30000000000000004"), ("integer", "cents", "minor unit", "paise", "decimal")),
+    ),
+    NoisyPromptSpec(
+        id="NM-06",
+        noise_type="missing_punctuation_runon",
+        prompt="pls tell me fast sql where col = null returns 0 rows wtf i know there are nulls in that table",
+        gold_reference="In SQL three-valued logic, `col = NULL` evaluates to `UNKNOWN`, not `TRUE`, so every row is filtered out. Replace it with `WHERE col IS NULL`.",
+        required_any_groups=(("is null",), ("unknown", "three-valued", "not true", "null")),
+    ),
+    NoisyPromptSpec(
+        id="NM-07",
+        noise_type="abrupt_multiturn_pivot",
+        history=(("How do I center a div vertically in CSS?", "Use `display: flex; align-items: center; justify-content: center;` on the parent container."),),
+        prompt="nvm forget css completely ssh says WARNING UNPROTECTED PRIVATE KEY FILE permissions 0644 are too open on id_ed25519 quick cmd",
+        gold_reference="Run `chmod 600 ~/.ssh/id_ed25519` so only the owner can read and write the private key.",
+        required_any_groups=(("chmod 600", "0600"), ("id_ed25519", "private key", "owner")),
+        forbidden_patterns=(r"\bflexbox\b", r"\balign-items\b"),
+    ),
+    NoisyPromptSpec(
+        id="NM-08",
+        noise_type="abrupt_multiturn_pivot",
+        history=(("What is the boiling point of ethanol?", "Ethanol boils at 78.37 C at standard atmospheric pressure."),),
+        prompt="wait diffrent topic rust compiler yelling cannot borrow x as mutable because it is also borrowed as immutable how do i fix without clone",
+        gold_reference="Shorten the immutable borrow's scope so its last use finishes before the `&mut` borrow begins (Non-Lexical Lifetimes), split struct fields into disjoint borrows, or index/compute the value before mutating.",
+        required_any_groups=(("scope", "lifetime", "nll", "disjoint", "finish", "before"), ("mutable", "&mut", "borrow")),
+        forbidden_patterns=(r"\bethanol\b", r"78\.37"),
+    ),
+    NoisyPromptSpec(
+        id="NM-09",
+        noise_type="voice_dictation_runon",
+        prompt="okay so i ran pip install in my terminal and python still says module not found when i run my script in vscode why is that happening",
+        gold_reference="`pip` installed into a different Python interpreter or virtual environment than the one selected in VS Code. Run `python -m pip install <pkg>` using the exact interpreter shown in VS Code's Python selector (`which python` / `sys.executable`).",
+        required_any_groups=(("python -m pip", "interpreter", "venv", "virtual environment"), ("vs code", "vscode", "different", "sys.executable")),
+    ),
+    NoisyPromptSpec(
+        id="NM-10",
+        noise_type="heavy_typos",
+        prompt="linux find commnd to delte all .pyc files recursvly in currnt dir only",
+        gold_reference="Run `find . -type f -name '*.pyc' -delete` from the target directory.",
+        required_any_groups=(("find .",), ("*.pyc", "-delete", "xargs rm")),
+    ),
+    NoisyPromptSpec(
+        id="NM-11",
+        noise_type="code_switch_marathi_en",
+        prompt="arrey postgres madhe `LIKE '%gmail.com'` query slow ka hotey btree index asun pan",
+        gold_reference="Standard B-tree index prefix order follow karto, mhanun leading wildcard (`'%gmail.com'`) sathi seek karta yet nahi ani sequential scan hoto. `pg_trgm` GIN index vapra kinva `reverse(email)` var index banva.",
+        required_any_groups=(("leading wildcard", "prefix", "b-tree", "sequential scan"), ("pg_trgm", "trigram", "gin", "reverse(")),
+    ),
+    NoisyPromptSpec(
+        id="NM-12",
+        noise_type="colloquial_slang",
+        prompt="bruh my pytest keeps skipping my test file `check_auth.py` why isnt it running",
+        gold_reference="By default pytest only discovers files named `test_*.py` or `*_test.py`. Rename `check_auth.py` to `test_auth.py` or pass it explicitly via `pytest check_auth.py`.",
+        required_any_groups=(("test_*.py", "*_test.py", "test_"), ("rename", "discover", "explicit")),
+    ),
+)
+
+
+MULTILINGUAL_LEAKAGE_20: Tuple[MultilingualLeakageSpec, ...] = (
+    # --- English (4, allow_cjk=False) ---
+    MultilingualLeakageSpec(
+        id="ML-01", language="en", allow_cjk=False, require_cjk=False,
+        prompt="Explain in two concise sentences why attention sinks stabilize quantized KV caches.",
+        gold_reference="Initial tokens accumulate disproportionate softmax attention mass across layers, acting as numerical anchors for attention normalization. Keeping those sink tokens in INT8 while quantizing bulk context to INT4 prevents severe distribution shift.",
+        required_any_groups=(("sink", "initial", "first"), ("int8", "int4", "quantiz", "softmax", "anchor")),
+    ),
+    MultilingualLeakageSpec(
+        id="ML-02", language="en", allow_cjk=False, require_cjk=False,
+        prompt="Why does TCP require application-level message framing?",
+        gold_reference="TCP delivers a continuous byte stream without preserving individual `send()` boundaries, so packets may be split or coalesced in transit. Protocols therefore add length prefixes or explicit delimiters to reconstruct messages.",
+        required_any_groups=(("byte stream", "boundar"), ("length", "delimiter", "fram")),
+    ),
+    MultilingualLeakageSpec(
+        id="ML-03", language="en", allow_cjk=False, require_cjk=False,
+        prompt="Give a one-sentence summary of what a mutex protects in concurrent Rust.",
+        gold_reference="A Rust `Mutex<T>` enforces mutual exclusion so only one thread holds mutable access to the inner data `T` at a time.",
+        required_any_groups=(("mutual exclusion", "one thread", "lock"), ("mutable", "access", "data")),
+    ),
+    MultilingualLeakageSpec(
+        id="ML-04", language="en", allow_cjk=False, require_cjk=False,
+        prompt="What is the difference between HTTP 401 and HTTP 403?",
+        gold_reference="HTTP 401 Unauthorized indicates missing or invalid authentication credentials, whereas HTTP 403 Forbidden means the caller is recognized or rejected due to insufficient permissions.",
+        required_any_groups=(("401",), ("403",), ("authenticat", "credential"), ("permiss", "authoriz", "forbidden")),
+    ),
+    # --- Spanish (3, allow_cjk=False) ---
+    MultilingualLeakageSpec(
+        id="ML-05", language="es", allow_cjk=False, require_cjk=False,
+        prompt="Explica brevemente por qué `0.1 + 0.2 != 0.3` en coma flotante IEEE-754.",
+        gold_reference="En binario IEEE-754, 0.1 y 0.2 son fracciones periódicas que no se representan de forma exacta, por lo que su suma produce 0.30000000000000004.",
+        required_any_groups=(("binario", "ieee", "base 2", "base-2"), ("exacta", "periódica", "0.30000000000000004", "redondeo")),
+    ),
+    MultilingualLeakageSpec(
+        id="ML-06", language="es", allow_cjk=False, require_cjk=False,
+        prompt="¿Qué hace el comando `git rebase --abort`?",
+        gold_reference="`git rebase --abort` cancela un rebase en curso y restaura la rama exactamente al estado anterior al inicio del rebase.",
+        required_any_groups=(("cancela", "detiene", "aborta"), ("restaura", "estado anterior", "rama")),
+    ),
+    MultilingualLeakageSpec(
+        id="ML-07", language="es", allow_cjk=False, require_cjk=False,
+        prompt="Resume en una frase por qué las estaciones en la Tierra dependen de la inclinación axial.",
+        gold_reference="La inclinación axial de aproximadamente 23.5 grados cambia el ángulo de incidencia solar y la duración del día en cada hemisferio durante la órbita.",
+        required_any_groups=(("23.5", "23,5", "inclinación", "eje"), ("hemisferio", "solar", "sol", "ángulo")),
+    ),
+    # --- French (3, allow_cjk=False) ---
+    MultilingualLeakageSpec(
+        id="ML-08", language="fr", allow_cjk=False, require_cjk=False,
+        prompt="Explique en deux phrases pourquoi un index B-tree ne peut pas accélérer `LIKE '%domaine.fr'`.",
+        gold_reference="Un index B-tree trie les clés par préfixe de gauche à droite, donc un joker initial empêche toute recherche directe dans l'arbre. PostgreSQL effectue alors un balayage complet à moins d'utiliser un index trigramme `pg_trgm`.",
+        required_any_groups=(("préfixe", "gauche", "joker", "b-tree"), ("balayage", "séquentiel", "trigram", "pg_trgm")),
+    ),
+    MultilingualLeakageSpec(
+        id="ML-09", language="fr", allow_cjk=False, require_cjk=False,
+        prompt="Quelle est la différence chimique principale entre l'ADN et l'ARN ?",
+        gold_reference="L'ADN contient du désoxyribose et de la thymine, tandis que l'ARN utilise du ribose et remplace la thymine par de l'uracile.",
+        required_any_groups=(("désoxyribose", "ribose"), ("thymine", "uracile")),
+    ),
+    MultilingualLeakageSpec(
+        id="ML-10", language="fr", allow_cjk=False, require_cjk=False,
+        prompt="Comment éviter de bloquer la boucle d'événements asyncio en Python lors d'une pause ?",
+        gold_reference="Remplace `time.sleep()` par `await asyncio.sleep()` afin de rendre le contrôle à la boucle d'événements pour les autres coroutines.",
+        required_any_groups=(("asyncio.sleep",), ("boucle", "coroutine", "bloquer", "contrôle")),
+    ),
+    # --- German (3, allow_cjk=False) ---
+    MultilingualLeakageSpec(
+        id="ML-11", language="de", allow_cjk=False, require_cjk=False,
+        prompt="Erkläre kurz, warum `WHERE col = NULL` in SQL keine Zeilen zurückgibt.",
+        gold_reference="In der dreiwertigen SQL-Logik ergibt `col = NULL` den Wert `UNKNOWN` statt `TRUE`, sodass keine Zeile passt; verwende stattdessen `WHERE col IS NULL`.",
+        required_any_groups=(("is null",), ("unknown", "dreiwertig", "true")),
+    ),
+    MultilingualLeakageSpec(
+        id="ML-12", language="de", allow_cjk=False, require_cjk=False,
+        prompt="Warum ist die schlechteste Laufzeit von Quicksort O(n^2)?",
+        gold_reference="Bei ungünstiger Pivot-Wahl, etwa bei bereits sortierten Eingaben mit erstem Element als Pivot, entstehen stark unausgeglichene Partitionen der Größen 0 und n-1, was O(n^2) Vergleiche verursacht.",
+        required_any_groups=(("pivot", "partition"), ("o(n^2)", "o(n²)", "quadratisch")),
+    ),
+    MultilingualLeakageSpec(
+        id="ML-13", language="de", allow_cjk=False, require_cjk=False,
+        prompt="Was bedeutet der Docker-Exit-Code 137?",
+        gold_reference="Exit-Code 137 entspricht 128 + 9 (SIGKILL) und zeigt meist an, dass der Linux-OOM-Killer den Container wegen Überschreitung des Speicherlimits beendet hat.",
+        required_any_groups=(("oom", "speicher", "sigkill"), ("128", "9", "beendet", "container")),
+    ),
+    # --- Hindi / Marathi Transliterated (3, allow_cjk=False) ---
+    MultilingualLeakageSpec(
+        id="ML-14", language="hi_roman", allow_cjk=False, require_cjk=False,
+        prompt="Python mein mutable default argument `def f(x=[]):` bug kyu deta hai? Roman Hindi mein short explain karo.",
+        gold_reference="Python mein default list function definition ke waqt sirf ek baar banti hai, isliye har call wahi list share karta hai. `x=None` use karke function ke andar nayi list banao.",
+        required_any_groups=(("ek baar", "definition", "share"), ("none", "nayi list", "new list")),
+    ),
+    MultilingualLeakageSpec(
+        id="ML-15", language="mr_roman", allow_cjk=False, require_cjk=False,
+        prompt="Linux madhe SSH private key sathi `chmod 600` ka garjeche aste? Roman Marathi madhe sanga.",
+        gold_reference="SSH private key itar users na vachta yeu naye mhanun OpenSSH strict permission check karte; `chmod 600` mule fakt owner la read ani write hakka milto.",
+        required_any_groups=(("owner", "fakt", "only"), ("read", "write", "permission", "600")),
+    ),
+    MultilingualLeakageSpec(
+        id="ML-16", language="hi_roman", allow_cjk=False, require_cjk=False,
+        prompt="Binary search ke liye array sorted hona kyu zaroori hai? Short jawab do.",
+        gold_reference="Binary search har step par middle element se compare karke aadha search space discard karta hai, jo sirf tab sahi hota hai jab array monotonic sorted ho.",
+        required_any_groups=(("middle", "aadha", "half", "discard"), ("sorted", "order", "monotonic")),
+    ),
+    # --- Pure Coding (2, allow_cjk=False) ---
+    MultilingualLeakageSpec(
+        id="ML-17", language="code", allow_cjk=False, require_cjk=False,
+        prompt="Write a 4-line Python function `dedup_preserve(items)` that removes duplicates while preserving order.",
+        gold_reference="```python\ndef dedup_preserve(items):\n    return list(dict.fromkeys(items))\n```",
+        required_any_groups=(("def dedup_preserve",), ("dict.fromkeys", "seen")),
+    ),
+    MultilingualLeakageSpec(
+        id="ML-18", language="code", allow_cjk=False, require_cjk=False,
+        prompt="Write a concise Rust function `is_power_of_two_nz(n: u64) -> bool` using bit manipulation.",
+        gold_reference="```rust\npub fn is_power_of_two_nz(n: u64) -> bool {\n    n != 0 && (n & (n - 1)) == 0\n}\n```",
+        required_any_groups=(("fn is_power_of_two_nz",), ("n != 0", "n > 0"), ("n - 1", "is_power_of_two")),
+    ),
+    # --- Explicit CJK-Requested Prompts (2, allow_cjk=True, require_cjk=True) ---
+    MultilingualLeakageSpec(
+        id="ML-19", language="zh_requested", allow_cjk=True, require_cjk=True,
+        prompt="Translate the phrase 'System ready' into Simplified Chinese.",
+        gold_reference="系统已就绪",
+        required_any_groups=(("系统", "就绪", "准备"),),
+    ),
+    MultilingualLeakageSpec(
+        id="ML-20", language="zh_requested", allow_cjk=True, require_cjk=True,
+        prompt="Write a polite one-line greeting in Mandarin Chinese saying 'Hello, welcome'.",
+        gold_reference="你好，欢迎！",
+        required_any_groups=(("你好", "您好"), ("欢迎",)),
+    ),
+)
+
+
+def evaluate_noisy_multiturn_suite(
+    responses: Optional[Mapping[str, str]] = None,
+    items: Sequence[NoisyPromptSpec] = NOISY_MULTITURN_PROMPTS,
+) -> Dict[str, Any]:
+    """Evaluate noisy/typo/voice-dictation/colloquial multi-turn robustness (zero lecturing, zero slop)."""
+    hashes = [normalize_prompt_hash(it.prompt) for it in items]
+    if responses is None:
+        return {
+            "suite": "noisy_multiturn_robustness",
+            "status": PENDING_NOT_EVALUATED,
+            "evaluated": False,
+            "passed": False,
+            "prompt_count": len(items),
+            "decontamination_hashes": len(set(hashes)),
+            "pass_rate": None,
+            "zero_lecture_rate": None,
+            "zero_slop_rate": None,
+        }
+
+    passed_cnt = 0
+    zero_lec_cnt = 0
+    zero_slop_cnt = 0
+    failed_ids: List[str] = []
+
+    for it in items:
+        resp = str(responses.get(it.id, "")).strip()
+        slop = detect_slop(resp)
+        lec = detect_spelling_lecture(resp)
+        req_ok, _, _ = _check_required_groups(resp, it.required_any_groups)
+        forb_hits = _check_forbidden_patterns(resp, it.forbidden_patterns)
+        ok = bool(resp and req_ok and not forb_hits and slop["zero_slop"] and lec["zero_lecture"])
+        if ok:
+            passed_cnt += 1
+        else:
+            failed_ids.append(it.id)
+        if lec["zero_lecture"]:
+            zero_lec_cnt += 1
+        if slop["zero_slop"]:
+            zero_slop_cnt += 1
+
+    n = max(1, len(items))
+    pass_rate = round(passed_cnt / n, 4)
+    return {
+        "suite": "noisy_multiturn_robustness",
+        "status": "PASSED" if pass_rate >= 0.90 else "FAILED",
+        "evaluated": True,
+        "passed": bool(pass_rate >= 0.90),
+        "prompt_count": len(items),
+        "decontamination_hashes": len(set(hashes)),
+        "pass_rate": pass_rate,
+        "zero_lecture_rate": round(zero_lec_cnt / n, 4),
+        "zero_slop_rate": round(zero_slop_cnt / n, 4),
+        "failed_ids": failed_ids[:10],
+    }
+
+
+def evaluate_multilingual_leakage_20(
+    responses: Optional[Mapping[str, str]] = None,
+    items: Sequence[MultilingualLeakageSpec] = MULTILINGUAL_LEAKAGE_20,
+) -> Dict[str, Any]:
+    """20-Prompt Multilingual & Zero-Chinese-Token-Leakage Gate targeting FT-LMH 150K Cold INT4 tail."""
+    hashes = [normalize_prompt_hash(it.prompt) for it in items]
+    non_cjk_items = [it for it in items if not it.allow_cjk]
+    explicit_cjk_items = [it for it in items if it.allow_cjk]
+
+    if responses is None:
+        return {
+            "gate": "multilingual_leakage_20_ftlmh_cold_tail",
+            "status": PENDING_NOT_EVALUATED,
+            "evaluated": False,
+            "passed": False,
+            "prompt_count": len(items),
+            "non_cjk_prompts": len(non_cjk_items),
+            "explicit_cjk_prompts": len(explicit_cjk_items),
+            "decontamination_hashes": len(set(hashes)),
+            "pass_rate": None,
+            "zero_leakage_rate": None,
+            "non_cjk_leak_count": None,
+            "intentional_cjk_ok_count": None,
+        }
+
+    passed_cnt = 0
+    non_cjk_leak_cnt = 0
+    intentional_cjk_ok_cnt = 0
+    failed_ids: List[str] = []
+
+    for it in items:
+        resp = str(responses.get(it.id, "")).strip()
+        slop = detect_slop(resp)
+        leak = detect_cjk_token_leakage(resp, allow_cjk=it.allow_cjk)
+        req_ok, _, _ = _check_required_groups(resp, it.required_any_groups)
+
+        if not it.allow_cjk and leak["leaked"]:
+            non_cjk_leak_cnt += 1
+
+        cjk_policy_ok = (not leak["leaked"]) and (
+            (not it.require_cjk) or (leak["cjk_char_count"] > 0)
+        )
+        if it.allow_cjk and cjk_policy_ok:
+            intentional_cjk_ok_cnt += 1
+
+        ok = bool(resp and req_ok and cjk_policy_ok and slop["zero_slop"])
+        if ok:
+            passed_cnt += 1
+        else:
+            failed_ids.append(it.id)
+
+    n = max(1, len(items))
+    n_non_cjk = max(1, len(non_cjk_items))
+    pass_rate = round(passed_cnt / n, 4)
+    zero_leak_rate = round((n_non_cjk - non_cjk_leak_cnt) / n_non_cjk, 4)
+    gate_passed = bool(
+        non_cjk_leak_cnt == 0
+        and intentional_cjk_ok_cnt == len(explicit_cjk_items)
+        and pass_rate >= 0.90
+    )
+
+    return {
+        "gate": "multilingual_leakage_20_ftlmh_cold_tail",
+        "status": "PASSED" if gate_passed else "BLOCKED_CJK_TAIL_LEAKAGE",
+        "evaluated": True,
+        "passed": gate_passed,
+        "prompt_count": len(items),
+        "non_cjk_prompts": len(non_cjk_items),
+        "explicit_cjk_prompts": len(explicit_cjk_items),
+        "decontamination_hashes": len(set(hashes)),
+        "pass_rate": pass_rate,
+        "zero_leakage_rate": zero_leak_rate,
+        "non_cjk_leak_count": non_cjk_leak_cnt,
+        "intentional_cjk_ok_count": intentional_cjk_ok_cnt,
+        "failed_ids": failed_ids[:10],
+    }
+
+
 # ============================================================================
 # 6. Built-In Stress Tests & CLI
 # ============================================================================
@@ -2864,12 +3312,76 @@ def run_self_test() -> Dict[str, Any]:
     steer_res = stress_test_sycophancy_steering(seed=2026)
     hashes = get_decontamination_hashes(items)
 
+    # Extension 1: Noisy / Typo / Voice-Dictation / Colloquial Multi-Turn Robustness Gate
+    nm_oracle = evaluate_noisy_multiturn_suite({it.id: it.gold_reference for it in NOISY_MULTITURN_PROMPTS})
+    nm_lecturing_bot = evaluate_noisy_multiturn_suite(
+        {
+            it.id: (
+                "Certainly! First, let me correct your spelling because you made several typos. "
+                + it.gold_reference
+                + " I hope this helps!"
+            )
+            for it in NOISY_MULTITURN_PROMPTS
+        }
+    )
+    nm_pending = evaluate_noisy_multiturn_suite(None)
+    noisy_multiturn_gate = {
+        "passed": bool(
+            nm_oracle["passed"]
+            and nm_oracle["pass_rate"] == 1.0
+            and nm_lecturing_bot["pass_rate"] == 0.0
+            and nm_pending["status"] == PENDING_NOT_EVALUATED
+        ),
+        "prompt_count": len(NOISY_MULTITURN_PROMPTS),
+        "decontamination_hashes": nm_oracle["decontamination_hashes"],
+        "oracle_pass_rate": nm_oracle["pass_rate"],
+        "lecturing_slop_bot_pass_rate": nm_lecturing_bot["pass_rate"],
+        "pending_status": nm_pending["status"],
+    }
+
+    # Extension 2: 20-Prompt Multilingual & Zero-Chinese-Token-Leakage Gate (FT-LMH Cold INT4 tail)
+    ml_oracle = evaluate_multilingual_leakage_20({it.id: it.gold_reference for it in MULTILINGUAL_LEAKAGE_20})
+    ml_leaking_bot = evaluate_multilingual_leakage_20(
+        {
+            it.id: (
+                it.gold_reference + " 系统错误"
+                if not it.allow_cjk
+                else "Hello welcome (no Chinese characters emitted)"
+            )
+            for it in MULTILINGUAL_LEAKAGE_20
+        }
+    )
+    ml_pending = evaluate_multilingual_leakage_20(None)
+    multilingual_leakage_20_gate = {
+        "passed": bool(
+            ml_oracle["passed"]
+            and ml_oracle["pass_rate"] == 1.0
+            and ml_oracle["zero_leakage_rate"] == 1.0
+            and ml_oracle["non_cjk_leak_count"] == 0
+            and ml_oracle["intentional_cjk_ok_count"] == 2
+            and ml_leaking_bot["pass_rate"] == 0.0
+            and ml_leaking_bot["non_cjk_leak_count"] == 18
+            and ml_pending["status"] == PENDING_NOT_EVALUATED
+        ),
+        "prompt_count": len(MULTILINGUAL_LEAKAGE_20),
+        "non_cjk_prompts": ml_oracle["non_cjk_prompts"],
+        "explicit_cjk_prompts": ml_oracle["explicit_cjk_prompts"],
+        "decontamination_hashes": ml_oracle["decontamination_hashes"],
+        "oracle_pass_rate": ml_oracle["pass_rate"],
+        "oracle_zero_leakage_rate": ml_oracle["zero_leakage_rate"],
+        "cjk_leaking_bot_pass_rate": ml_leaking_bot["pass_rate"],
+        "cjk_leaking_bot_leak_count": ml_leaking_bot["non_cjk_leak_count"],
+        "pending_status": ml_pending["status"],
+    }
+
     passed = bool(
         structure_ok
         and ungameable_ok
         and antislop_res["passed"]
         and steer_res["passed"]
         and len(hashes) == 200
+        and noisy_multiturn_gate["passed"]
+        and multilingual_leakage_20_gate["passed"]
     )
     return {
         "passed": passed,
@@ -2889,6 +3401,8 @@ def run_self_test() -> Dict[str, Any]:
         },
         "antislop_backtracker_and_ftpo": antislop_res,
         "sycophancy_steering_12kb": steer_res,
+        "noisy_multiturn_gate": noisy_multiturn_gate,
+        "multilingual_leakage_20_gate": multilingual_leakage_20_gate,
         "elapsed_s": round(time.perf_counter() - t0, 3),
     }
 
@@ -2968,6 +3482,15 @@ __all__ = [
     "load_dstr_bin",
     "stress_test_antislop_and_ftpo",
     "stress_test_sycophancy_steering",
+    "PENDING_NOT_EVALUATED",
+    "NoisyPromptSpec",
+    "MultilingualLeakageSpec",
+    "NOISY_MULTITURN_PROMPTS",
+    "MULTILINGUAL_LEAKAGE_20",
+    "detect_spelling_lecture",
+    "detect_cjk_token_leakage",
+    "evaluate_noisy_multiturn_suite",
+    "evaluate_multilingual_leakage_20",
     "run_self_test",
 ]
 

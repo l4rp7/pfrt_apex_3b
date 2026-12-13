@@ -1,0 +1,84 @@
+# ==============================================================================
+# PFR-T-Apex-3B — Canonical Ollama Modelfile (GGUF Static-Depth Fallback)
+# Maintainer: l4rp7
+#
+# IMPORTANT FORMAT & CAPABILITY DISCLOSURE (GGUF vs Native .pfrt v2.5):
+# - This Modelfile targets the static-depth GGUF fallback build (e.g. Q4_K_M),
+#   which executes a standard K=1 single-pass forward graph in Ollama / llama.cpp.
+# - The GGUF fallback does NOT execute PFR-T-Apex-3B's native recurrent engine:
+#     * No BITCOS 1.485-bit bitmap + compacted sign-stream ternary kernels
+#     * No DTR-1% salient-column dual-trit residual plane
+#     * No SC-CBB 1-bit XOR phase folding (20 atoms -> 1,140 virtual phases)
+#     * No TaH2 adaptive halting (K=1..16) or InfiLoop anchored recurrence
+#     * No xHC-Flash expanded residual bus or FT-LMH hot/cold tiered lm_head
+#     * No zero-copy mmap .tfat-v2 Fact Atlas + CRLEM-v2 authority bus
+# - For full native looped reasoning, ~1.25 GB BITCOS footprint, and .tfat-v2
+#   Fact Atlas grounding, run the native `pfrt_apex_engine` binary on `.pfrt` v2.5.
+# - Sampling parameters below are locked 1-to-1 with `packaging/generation_config.json`
+#   and `packaging/chat_template.jinja`.
+# ==============================================================================
+
+FROM ./pfrt-apex-3b-q4_k_m.gguf
+
+# Locked canonical sampling defaults (exact parity with generation_config.json)
+PARAMETER temperature 0.6
+PARAMETER top_p 0.95
+PARAMETER top_k 40
+PARAMETER repeat_penalty 1.05
+PARAMETER num_predict 4096
+PARAMETER num_ctx 32768
+PARAMETER stop "<|im_end|>"
+PARAMETER stop "</tool_call>"
+PARAMETER stop "<|endoftext|>"
+
+SYSTEM """You are PFR-T-Apex-3B, a precise and helpful assistant. Use <think>...</think> for internal reasoning unless the user includes /no_think."""
+
+TEMPLATE """{{- if or .System .Tools }}<|im_start|>system
+{{- if .System }}
+{{ .System }}
+{{- end }}
+{{- if .Tools }}
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{{- range .Tools }}
+{"type": "function", "function": {{ .Function }}}
+{{- end }}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call>
+{{- end }}<|im_end|>
+{{ end }}
+{{- range $i, $_ := .Messages }}
+{{- $last := eq (len (slice $.Messages $i)) 1 -}}
+{{- if eq .Role "user" }}<|im_start|>user
+{{ .Content }}<|im_end|>
+{{ else if eq .Role "assistant" }}<|im_start|>assistant
+{{ if (and $.IsThinkSet (and .Thinking (or $last (eq (len (slice $.Messages $i)) 1)))) }}<think>
+{{ .Thinking }}
+</think>
+{{ end }}{{ .Content }}{{- if .ToolCalls }}
+{{- range .ToolCalls }}
+<tool_call>
+{"name": "{{ .Function.Name }}", "arguments": {{ .Function.Arguments }}}
+</tool_call>
+{{- end }}{{- end }}<|im_end|>
+{{ else if eq .Role "tool" }}<|im_start|>user
+<tool_response>
+{{ .Content }}
+</tool_response><|im_end|>
+{{ end }}
+{{- if and (ne .Role "assistant") $last }}<|im_start|>assistant
+{{ if and $.IsThinkSet (not $.Think) }}<think>
+
+</think>
+{{ else }}<think>
+{{ end }}{{ end }}
+{{- end }}"""

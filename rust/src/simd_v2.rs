@@ -23,6 +23,74 @@
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+/// Runtime-detected CPU SIMD dispatch tier.
+///
+/// Every AVX2/FMA/BMI2/POPCNT kernel in this module is guarded behind runtime feature
+/// detection so portable binaries (compiled without `-C target-cpu=native`) never trigger
+/// `SIGILL` on older x86_64 CPUs or non-x86 hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuSimdTier {
+    /// x86_64 with AVX2 + FMA + BMI2 + POPCNT (full BITCOS `_pdep_u64` + LoopFold-B8 fast path).
+    Avx2FmaBmi2,
+    /// x86_64 with baseline AVX2 (uses AVX2 I2_S/SC-CBB kernels with portable BITCOS fallback).
+    Avx2,
+    /// aarch64 with NEON SIMD acceleration.
+    NeonAarch64,
+    /// Portable scalar fallback (zero ISA-specific instructions; safe on any CPU).
+    ScalarPortable,
+}
+
+impl CpuSimdTier {
+    /// Human-readable canonical identifier for diagnostics, CLI logs, and `/health`.
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CpuSimdTier::Avx2FmaBmi2 => "avx2+fma+bmi2",
+            CpuSimdTier::Avx2 => "avx2",
+            CpuSimdTier::NeonAarch64 => "neon-aarch64",
+            CpuSimdTier::ScalarPortable => "scalar-portable",
+        }
+    }
+
+    /// Returns `true` when hardware SIMD instructions are active.
+    #[inline]
+    pub fn is_accelerated(self) -> bool {
+        !matches!(self, CpuSimdTier::ScalarPortable)
+    }
+}
+
+/// Detect the highest safe SIMD execution tier supported by the current CPU at runtime.
+#[inline]
+pub fn detect_cpu_simd_tier() -> CpuSimdTier {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let has_avx2 = is_x86_feature_detected!("avx2");
+        if has_avx2
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("popcnt")
+        {
+            return CpuSimdTier::Avx2FmaBmi2;
+        }
+        if has_avx2 {
+            return CpuSimdTier::Avx2;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return CpuSimdTier::NeonAarch64;
+        }
+    }
+    CpuSimdTier::ScalarPortable
+}
+
+/// Canonical name of the active runtime SIMD backend (`detect_cpu_simd_tier().as_str()`).
+#[inline]
+pub fn active_simd_backend_name() -> &'static str {
+    detect_cpu_simd_tier().as_str()
+}
+
 /// Number of ternary weights per BitNet `I2_S` interleaved block (32 packed bytes).
 pub const I2S_BLOCK_WEIGHTS: usize = 128;
 /// Number of packed bytes per BitNet `I2_S` 128-weight block.
@@ -963,8 +1031,38 @@ pub fn apply_lp_dst_gain_avx2(out: &mut [f32], gain: &[f32]) {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            unsafe {
+                apply_lp_dst_gain_neon(out, gain);
+            }
+            return;
+        }
+    }
+
     for (o, &g) in out.iter_mut().zip(gain.iter()) {
         *o *= g;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn apply_lp_dst_gain_neon(out: &mut [f32], gain: &[f32]) {
+    use std::arch::aarch64::*;
+    let n = out.len();
+    let op = out.as_mut_ptr();
+    let gp = gain.as_ptr();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let vo = vld1q_f32(op.add(i));
+        let vg = vld1q_f32(gp.add(i));
+        vst1q_f32(op.add(i), vmulq_f32(vo, vg));
+        i += 4;
+    }
+    while i < n {
+        *op.add(i) *= *gp.add(i);
+        i += 1;
     }
 }
 
@@ -4603,11 +4701,40 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
             return unsafe { dot_f32_avx2(a, b) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return unsafe { dot_f32_neon(a, b) };
+        }
+    }
     let mut s = 0.0f32;
     for (&x, &y) in a.iter().zip(b.iter()) {
         s += x * y;
     }
     s
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let n = a.len();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    let mut acc = vdupq_n_f32(0.0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let va = vld1q_f32(ap.add(i));
+        let vb = vld1q_f32(bp.add(i));
+        acc = vfmaq_f32(acc, va, vb);
+        i += 4;
+    }
+    let mut sum = vaddvq_f32(acc);
+    while i < n {
+        sum += (*ap.add(i)) * (*bp.add(i));
+        i += 1;
+    }
+    sum
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -5164,6 +5291,206 @@ fn dtr_dot_addsub(q_row: &[i8], x_sal: &[f32]) -> f32 {
         }
     }
     dtr_dot_addsub_scalar(q_row, x_sal)
+}
+
+// ============================================================================
+// 8b. Portable Scalar Fallback Reference Entrypoints (Zero-ISA Parity & Verification)
+// ============================================================================
+
+/// Portable scalar activation quantizer with optional `SC-CBB` sign scatter.
+pub fn quantize_act_i8_scalar_portable(
+    x: &[f32],
+    triple: Option<&ScCbbTriple<'_>>,
+    out_q: &mut [i8],
+) -> QuantizedActStats {
+    assert_eq!(x.len(), out_q.len());
+    if x.is_empty() {
+        return QuantizedActStats {
+            scale: 0.0,
+            y_sum: 0,
+        };
+    }
+    quantize_act_i8_scalar(x, triple, out_q)
+}
+
+/// Portable scalar `SC-CBB` output sign flip.
+pub fn apply_sccbb_sign_out_scalar_portable(out: &mut [f32], triple: &ScCbbTriple<'_>) {
+    assert!(triple.dim >= out.len());
+    for i in 0..out.len() {
+        if triple.bit_at(i) == 1 {
+            out[i] = -out[i];
+        }
+    }
+}
+
+/// Portable scalar `I2_S` matrix-vector product with optional `SC-CBB` input/output sign folding.
+pub fn i2s_matvec_f32_scalar_portable(
+    w: &PackedI2S,
+    x: &[f32],
+    in_triple: Option<&ScCbbTriple<'_>>,
+    out_triple: Option<&ScCbbTriple<'_>>,
+    out: &mut [f32],
+) {
+    assert_eq!(x.len(), w.cols());
+    assert_eq!(out.len(), w.rows());
+    let mut q_buf = vec![0i8; w.cols()];
+    let stats = quantize_act_i8_scalar_portable(x, in_triple, &mut q_buf);
+    let combined_scale = w.scale() * stats.scale;
+    if combined_scale == 0.0 {
+        for v in out.iter_mut() {
+            *v = 0.0;
+        }
+    } else {
+        i2s_matvec_scalar(w, &q_buf, combined_scale, stats.y_sum, out);
+    }
+    if let Some(t_out) = out_triple {
+        apply_sccbb_sign_out_scalar_portable(out, t_out);
+    }
+}
+
+/// Portable scalar `BITCOS` matrix-vector product with optional `SC-CBB` and `LP-DST`.
+pub fn bitcos_matvec_scalar_portable(
+    w: &PackedBitcos,
+    x: &[f32],
+    in_triple: Option<&ScCbbTriple<'_>>,
+    out_triple: Option<&ScCbbTriple<'_>>,
+    lp_dst_gain: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    assert_eq!(x.len(), w.cols());
+    assert_eq!(out.len(), w.rows());
+    let mut q_buf = vec![0i8; w.cols()];
+    let stats = quantize_act_i8_scalar_portable(x, in_triple, &mut q_buf);
+    if stats.scale == 0.0 {
+        for v in out.iter_mut() {
+            *v = 0.0;
+        }
+    } else {
+        bitcos_matvec_scalar(w, &q_buf, stats.scale, out);
+    }
+    if let Some(t_out) = out_triple {
+        apply_sccbb_sign_out_scalar_portable(out, t_out);
+    }
+    if let Some(gain) = lp_dst_gain {
+        for (o, &g) in out.iter_mut().zip(gain.iter()) {
+            *o *= g;
+        }
+    }
+}
+
+/// Portable scalar 8-lane `LoopFold-B8` (`I2_S` + optional `SC-CBB` + `row_ratios` + `LP-DST` + `DTR`).
+#[allow(clippy::too_many_arguments)]
+pub fn loopfold_b8_matvec_scalar_portable(
+    w: &PackedI2S,
+    xs: [&[f32]; 8],
+    in_bank: Option<&ScCbbBank>,
+    in_phases: [usize; 8],
+    out_bank: Option<&ScCbbBank>,
+    out_phases: [usize; 8],
+    row_ratios: Option<&[f32]>,
+    lp_dst_gains: Option<[&[f32]; 8]>,
+    dtr: Option<&DtrResidualPatch>,
+    outs: [&mut [f32]; 8],
+) {
+    let rows = w.rows();
+    let cols = w.cols();
+    let dtr_x_sal = dtr.map(|p| gather_dtr_x_sal_batch8(p, xs, in_bank, in_phases));
+    let mut q_buf = vec![0i8; cols];
+    for l in 0..8 {
+        let t_in = in_bank.map(|b| b.triple_for_phase(in_phases[l]));
+        let stats = quantize_act_i8_scalar_portable(xs[l], t_in.as_ref(), &mut q_buf);
+        let combined = w.scale() * stats.scale;
+        if combined == 0.0 {
+            for v in outs[l].iter_mut() {
+                *v = 0.0;
+            }
+        } else {
+            i2s_matvec_scalar(w, &q_buf, combined, stats.y_sum, outs[l]);
+        }
+        let t_out = out_bank.map(|b| b.triple_for_phase(out_phases[l]));
+        if let Some(ref t) = t_out {
+            apply_sccbb_sign_out_scalar_portable(outs[l], t);
+        }
+        if let Some(rr) = row_ratios {
+            for r in 0..rows {
+                outs[l][r] *= rr[r];
+            }
+        }
+        if let Some(gs) = lp_dst_gains {
+            for r in 0..rows {
+                outs[l][r] *= gs[l][r];
+            }
+        }
+        if let (Some(p), Some(ref xs_sal)) = (dtr, &dtr_x_sal) {
+            let n_sal = p.salient_cols.len();
+            for r in 0..rows {
+                let mut delta =
+                    dtr_dot_addsub_scalar(&p.q2_trits[r * n_sal..(r + 1) * n_sal], &xs_sal[l])
+                        * p.s2_scales[r];
+                if let Some(ref t) = t_out {
+                    delta *= t.sign_at(r);
+                }
+                if let Some(gs) = lp_dst_gains {
+                    delta *= gs[l][r];
+                }
+                outs[l][r] += delta;
+            }
+        }
+    }
+}
+
+/// Portable scalar 8-lane `BITCOS LoopFold-B8` (+ optional `SC-CBB` + `LP-DST` + `DTR`).
+#[allow(clippy::too_many_arguments)]
+pub fn bitcos_loopfold_b8_matvec_scalar_portable(
+    w: &PackedBitcos,
+    xs: [&[f32]; 8],
+    in_bank: Option<&ScCbbBank>,
+    in_phases: [usize; 8],
+    out_bank: Option<&ScCbbBank>,
+    out_phases: [usize; 8],
+    lp_dst_gains: Option<[&[f32]; 8]>,
+    dtr: Option<&DtrResidualPatch>,
+    outs: [&mut [f32]; 8],
+) {
+    let rows = w.rows();
+    let cols = w.cols();
+    let dtr_x_sal = dtr.map(|p| gather_dtr_x_sal_batch8(p, xs, in_bank, in_phases));
+    let mut q_buf = vec![0i8; cols];
+    for l in 0..8 {
+        let t_in = in_bank.map(|b| b.triple_for_phase(in_phases[l]));
+        let stats = quantize_act_i8_scalar_portable(xs[l], t_in.as_ref(), &mut q_buf);
+        if stats.scale == 0.0 {
+            for v in outs[l].iter_mut() {
+                *v = 0.0;
+            }
+        } else {
+            bitcos_matvec_scalar(w, &q_buf, stats.scale, outs[l]);
+        }
+        let t_out = out_bank.map(|b| b.triple_for_phase(out_phases[l]));
+        if let Some(ref t) = t_out {
+            apply_sccbb_sign_out_scalar_portable(outs[l], t);
+        }
+        if let Some(gs) = lp_dst_gains {
+            for r in 0..rows {
+                outs[l][r] *= gs[l][r];
+            }
+        }
+        if let (Some(p), Some(ref xs_sal)) = (dtr, &dtr_x_sal) {
+            let n_sal = p.salient_cols.len();
+            for r in 0..rows {
+                let mut delta =
+                    dtr_dot_addsub_scalar(&p.q2_trits[r * n_sal..(r + 1) * n_sal], &xs_sal[l])
+                        * p.s2_scales[r];
+                if let Some(ref t) = t_out {
+                    delta *= t.sign_at(r);
+                }
+                if let Some(gs) = lp_dst_gains {
+                    delta *= gs[l][r];
+                }
+                outs[l][r] += delta;
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -5941,6 +6268,180 @@ mod tests {
                 "Fused I2_S LoopFold-B8 lane {} failed literal 0.00e0 parity",
                 l
             );
+        }
+    }
+
+    #[test]
+    fn test_runtime_cpu_simd_tier_dispatch_and_backend_name() {
+        let tier = detect_cpu_simd_tier();
+        let name = active_simd_backend_name();
+        assert_eq!(name, tier.as_str());
+        assert!(!name.is_empty());
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("fma")
+                && is_x86_feature_detected!("bmi2")
+                && is_x86_feature_detected!("popcnt")
+            {
+                assert_eq!(tier, CpuSimdTier::Avx2FmaBmi2);
+                assert_eq!(name, "avx2+fma+bmi2");
+                assert!(tier.is_accelerated());
+            } else if is_x86_feature_detected!("avx2") {
+                assert_eq!(tier, CpuSimdTier::Avx2);
+                assert_eq!(name, "avx2");
+                assert!(tier.is_accelerated());
+            } else {
+                assert_eq!(tier, CpuSimdTier::ScalarPortable);
+                assert_eq!(name, "scalar-portable");
+                assert!(!tier.is_accelerated());
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            assert_eq!(tier, CpuSimdTier::ScalarPortable);
+            assert_eq!(name, "scalar-portable");
+            assert!(!tier.is_accelerated());
+        }
+    }
+
+    #[test]
+    fn test_avx2_vs_scalar_portable_exact_parity_bitcos_i2s_sccbb_loopfold_b8() {
+        let rows = 640usize; // > RAYON_ROW_SPLIT_THRESHOLD to cover threaded AVX2 path too
+        let cols = 512usize;
+        let mut rng = TestRng::new(0xC0DE_2026);
+        let w_f32: Vec<f32> = (0..rows * cols).map(|_| rng.next_f32()).collect();
+        let (bc, patch) = DtrResidualPatch::quantize_from_f32(&w_f32, rows, cols, None, 0.0625, 32);
+        let i2s = bc.to_i2s();
+        let base_scale = i2s.scale();
+        let row_ratios: Vec<f32> = bc
+            .row_scales()
+            .iter()
+            .map(|&rs| if base_scale > 0.0 { rs / base_scale } else { 1.0 })
+            .collect();
+
+        let in_bank = ScCbbBank::deterministic_rademacher(20, cols, 0x1122);
+        let out_bank = ScCbbBank::deterministic_rademacher(20, rows, 0x3344);
+        let xs8: Vec<Vec<f32>> = (0..8)
+            .map(|_| (0..cols).map(|_| rng.next_f32()).collect())
+            .collect();
+        let gs8: Vec<Vec<f32>> = (0..8)
+            .map(|_| (0..rows).map(|_| 0.4 + rng.next_f32().abs()).collect())
+            .collect();
+        let in_p = [2, 19, 41, 73, 107, 211, 503, 997];
+        let out_p = [7, 29, 53, 89, 131, 251, 601, 1021];
+
+        // 1. SC-CBB quantization + output sign flip exact parity (AVX2 vs portable scalar)
+        let t_in0 = in_bank.triple_for_phase(in_p[0]);
+        let t_out0 = out_bank.triple_for_phase(out_p[0]);
+        let mut q_fast = vec![0i8; cols];
+        let mut q_scalar = vec![0i8; cols];
+        let st_fast = quantize_act_i8_avx2(&xs8[0], Some(&t_in0), &mut q_fast);
+        let st_scalar = quantize_act_i8_scalar_portable(&xs8[0], Some(&t_in0), &mut q_scalar);
+        assert_eq!(st_fast, st_scalar, "SC-CBB quantize stats mismatch");
+        assert_eq!(q_fast, q_scalar, "SC-CBB quantize i8 output mismatch");
+
+        let mut s_fast = gs8[0].clone();
+        let mut s_scalar = gs8[0].clone();
+        apply_sccbb_sign_out_avx2(&mut s_fast, &t_out0);
+        apply_sccbb_sign_out_scalar_portable(&mut s_scalar, &t_out0);
+        assert_eq!(s_fast, s_scalar, "SC-CBB output sign flip parity mismatch");
+
+        // 2. BITCOS single-token exact parity (AVX2+BMI2 vs portable scalar)
+        let mut bc_fast = vec![0.0f32; rows];
+        let mut bc_scalar = vec![0.0f32; rows];
+        bitcos_matvec(&bc, &xs8[0], Some(&t_in0), Some(&t_out0), Some(&gs8[0]), &mut bc_fast);
+        bitcos_matvec_scalar_portable(
+            &bc,
+            &xs8[0],
+            Some(&t_in0),
+            Some(&t_out0),
+            Some(&gs8[0]),
+            &mut bc_scalar,
+        );
+        assert_eq!(bc_fast, bc_scalar, "BITCOS AVX2 vs scalar exact parity mismatch");
+
+        // 3. I2_S single-token exact parity (AVX2 vs portable scalar)
+        let mut i2s_fast = vec![0.0f32; rows];
+        let mut i2s_scalar = vec![0.0f32; rows];
+        i2s_matvec_f32(&i2s, &xs8[0], Some(&t_in0), Some(&t_out0), &mut i2s_fast);
+        i2s_matvec_f32_scalar_portable(&i2s, &xs8[0], Some(&t_in0), Some(&t_out0), &mut i2s_scalar);
+        assert_eq!(i2s_fast, i2s_scalar, "I2_S AVX2 vs scalar exact parity mismatch");
+
+        // 4. LoopFold-B8 (I2_S + BITCOS) exact parity (AVX2 vs portable scalar)
+        let mut lf_i2s_fast = [
+            vec![0.0f32; rows], vec![0.0f32; rows], vec![0.0f32; rows], vec![0.0f32; rows],
+            vec![0.0f32; rows], vec![0.0f32; rows], vec![0.0f32; rows], vec![0.0f32; rows],
+        ];
+        let mut lf_i2s_scalar = lf_i2s_fast.clone();
+        let mut lf_bc_fast = lf_i2s_fast.clone();
+        let mut lf_bc_scalar = lf_i2s_fast.clone();
+
+        {
+            let [ref mut a0, ref mut a1, ref mut a2, ref mut a3, ref mut a4, ref mut a5, ref mut a6, ref mut a7] = lf_i2s_fast;
+            loopfold_b8_matvec_fused(
+                &i2s,
+                [&xs8[0], &xs8[1], &xs8[2], &xs8[3], &xs8[4], &xs8[5], &xs8[6], &xs8[7]],
+                Some(&in_bank), in_p, Some(&out_bank), out_p, Some(&row_ratios),
+                Some([&gs8[0], &gs8[1], &gs8[2], &gs8[3], &gs8[4], &gs8[5], &gs8[6], &gs8[7]]),
+                Some(&patch),
+                [a0, a1, a2, a3, a4, a5, a6, a7],
+            );
+        }
+        {
+            let [ref mut b0, ref mut b1, ref mut b2, ref mut b3, ref mut b4, ref mut b5, ref mut b6, ref mut b7] = lf_i2s_scalar;
+            loopfold_b8_matvec_scalar_portable(
+                &i2s,
+                [&xs8[0], &xs8[1], &xs8[2], &xs8[3], &xs8[4], &xs8[5], &xs8[6], &xs8[7]],
+                Some(&in_bank), in_p, Some(&out_bank), out_p, Some(&row_ratios),
+                Some([&gs8[0], &gs8[1], &gs8[2], &gs8[3], &gs8[4], &gs8[5], &gs8[6], &gs8[7]]),
+                Some(&patch),
+                [b0, b1, b2, b3, b4, b5, b6, b7],
+            );
+        }
+        {
+            let [ref mut c0, ref mut c1, ref mut c2, ref mut c3, ref mut c4, ref mut c5, ref mut c6, ref mut c7] = lf_bc_fast;
+            bitcos_loopfold_b8_matvec_fused(
+                &bc,
+                [&xs8[0], &xs8[1], &xs8[2], &xs8[3], &xs8[4], &xs8[5], &xs8[6], &xs8[7]],
+                Some(&in_bank), in_p, Some(&out_bank), out_p,
+                Some([&gs8[0], &gs8[1], &gs8[2], &gs8[3], &gs8[4], &gs8[5], &gs8[6], &gs8[7]]),
+                Some(&patch),
+                [c0, c1, c2, c3, c4, c5, c6, c7],
+            );
+        }
+        {
+            let [ref mut d0, ref mut d1, ref mut d2, ref mut d3, ref mut d4, ref mut d5, ref mut d6, ref mut d7] = lf_bc_scalar;
+            bitcos_loopfold_b8_matvec_scalar_portable(
+                &bc,
+                [&xs8[0], &xs8[1], &xs8[2], &xs8[3], &xs8[4], &xs8[5], &xs8[6], &xs8[7]],
+                Some(&in_bank), in_p, Some(&out_bank), out_p,
+                Some([&gs8[0], &gs8[1], &gs8[2], &gs8[3], &gs8[4], &gs8[5], &gs8[6], &gs8[7]]),
+                Some(&patch),
+                [d0, d1, d2, d3, d4, d5, d6, d7],
+            );
+        }
+
+        for l in 0..8 {
+            for r in 0..rows {
+                let di = (lf_i2s_fast[l][r] - lf_i2s_scalar[l][r]).abs();
+                assert!(
+                    di <= 1e-5,
+                    "LoopFold-B8 I2_S AVX2 vs scalar diff {:.3e} at lane {} row {}",
+                    di,
+                    l,
+                    r
+                );
+                let db = (lf_bc_fast[l][r] - lf_bc_scalar[l][r]).abs();
+                assert!(
+                    db <= 1e-5,
+                    "LoopFold-B8 BITCOS AVX2 vs scalar diff {:.3e} at lane {} row {}",
+                    db,
+                    l,
+                    r
+                );
+            }
         }
     }
 }

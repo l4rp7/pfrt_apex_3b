@@ -10,7 +10,9 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::path::Path;
 use std::process;
+use std::sync::Arc;
 use std::time::Instant;
 
 use pfrt_apex_engine::loopmax::{
@@ -20,9 +22,11 @@ use pfrt_apex_engine::loopmax::{
 };
 use pfrt_apex_engine::model_apex::{ApexKvCache, PfrtApexModel, SoftThinkingConfig};
 use pfrt_apex_engine::pfrt_v2_io::{PfrtV2Dtype, PfrtV2File};
+use pfrt_apex_engine::server::{default_worker_threads, run_serve, ServeConfig};
 use pfrt_apex_engine::simd_v2::{
-    bitcos_loopfold_b8_matvec, bitcos_matvec, bitcos_unpack_block128, i2s_row4_matvec,
-    loopfold_b8_matvec, quantize_act_i8_avx2, PackedBitcos, PackedI2S, BITCOS_BLOCK_WEIGHTS,
+    active_simd_backend_name, bitcos_loopfold_b8_matvec, bitcos_matvec, bitcos_unpack_block128,
+    i2s_row4_matvec, loopfold_b8_matvec, quantize_act_i8_avx2, PackedBitcos, PackedI2S,
+    BITCOS_BLOCK_WEIGHTS,
 };
 use pfrt_apex_engine::tfat_atlas::{
     scan_hamming256_batch, CrlemArbitrationPath, CrlemAuthorityBus, CrlemBusConfig,
@@ -39,7 +43,12 @@ fn print_usage() {
          \x20 pfrt_apex_engine bench-bitcos [--rows <R>] [--cols <C>] [--iters <N>]\n\
          \x20 pfrt_apex_engine bench-loopmax <model.pfrt|smoke> [--k-draft 1 --k-verify 8 --tokens 32 --atlas <dir> --adaptive-halt --chain-aware --i2s-fast]\n\
          \x20 pfrt_apex_engine atlas-bench <atlas_dir> [--queries 500 --top-k 4 --n-probe 8]\n\
-         \x20 pfrt_apex_engine infer <model.pfrt|smoke> <prompt_ids> [--atlas <dir> --max-tokens 16 --k-draft 1 --k-verify 8 --adaptive-halt --best-of-n 1 --soft-thinking --chain-aware --prm-beam --i2s-fast]"
+         \x20 pfrt_apex_engine infer <model.pfrt|smoke> <prompt_ids> [--atlas <dir> --max-tokens 16 --k-draft 1 --k-verify 8 --adaptive-halt --best-of-n 1 --soft-thinking --chain-aware --prm-beam --i2s-fast]\n\
+         \x20 pfrt_apex_engine serve <model.pfrt|smoke> [--host 127.0.0.1 --port 8080 --atlas <dir> --threads <N> --unsafe-exec --max-context <N>]\n\
+         \x20 pfrt_apex_engine --serve <model.pfrt|smoke> [same flags as serve]\n\
+         \n\
+         GLOBAL FLAGS:\n\
+         \x20 --threads <N>  Worker threads for Rayon pool (default: max(1, available_parallelism - 1))"
     );
 }
 
@@ -1281,20 +1290,174 @@ fn cmd_infer(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+// ============================================================================
+// Subcommand 7: `serve` / `--serve` (Pure-Rust OpenAI HTTP/SSE Local Server)
+// ============================================================================
+
+fn parse_u16_arg(args: &[String], idx: usize, flag: &str) -> Result<u16, String> {
+    if idx + 1 >= args.len() {
+        return Err(format!("missing value after {}", flag));
+    }
+    args[idx + 1]
+        .parse::<u16>()
+        .map_err(|e| format!("invalid port for {} ('{}'): {}", flag, args[idx + 1], e))
+}
+
+fn configure_rayon_pool(threads: usize) {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .build_global();
+}
+
+fn derive_model_id(spec: &str) -> String {
+    if spec == "smoke" || spec == "--smoke" {
+        return "pfr-t-apex-smoke".to_string();
+    }
+    Path::new(spec)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "pfr-t-apex-3b".to_string())
+}
+
+fn cmd_serve(args: &[String], configured_threads: usize) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(
+            "usage: pfrt_apex_engine serve <model.pfrt|smoke> [--host 127.0.0.1 --port 8080 --atlas <dir> --threads <N> --unsafe-exec --max-context <N>]"
+                .to_string(),
+        );
+    }
+
+    let model_spec = &args[0];
+    let mut cfg = ServeConfig::default();
+    cfg.model_id = derive_model_id(model_spec);
+    cfg.threads = configured_threads.max(1);
+    let mut atlas_dir: Option<String> = None;
+    let mut unpack_i2s = false;
+
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" => {
+                if i + 1 >= args.len() {
+                    return Err("missing value after --host".to_string());
+                }
+                cfg.host = args[i + 1].clone();
+                i += 2;
+            }
+            "--port" => {
+                cfg.port = parse_u16_arg(args, i, "--port")?;
+                i += 2;
+            }
+            "--atlas" => {
+                if i + 1 >= args.len() {
+                    return Err("missing value after --atlas".to_string());
+                }
+                atlas_dir = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--threads" => {
+                let t = parse_usize_arg(args, i, "--threads")?;
+                if t == 0 {
+                    return Err("--threads must be >= 1".to_string());
+                }
+                cfg.threads = t;
+                i += 2;
+            }
+            "--unsafe-exec" => {
+                cfg.unsafe_exec = true;
+                i += 1;
+            }
+            "--max-context" => {
+                let mc = parse_usize_arg(args, i, "--max-context")?;
+                if mc == 0 {
+                    return Err("--max-context must be >= 1".to_string());
+                }
+                cfg.max_context_len = mc;
+                i += 2;
+            }
+            "--i2s-fast" => {
+                unpack_i2s = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown argument to serve: {}", other)),
+        }
+    }
+
+    // Validate loopback-only bind policy before loading weights
+    let _ = cfg.validate_bind_addr()?;
+
+    let t_boot = Instant::now();
+    let model = Arc::new(load_model_or_smoke(model_spec, unpack_i2s)?);
+    let atlas = match &atlas_dir {
+        Some(dir) => Some(Arc::new(load_atlas_bus(dir)?)),
+        None => None,
+    };
+    cfg.cold_start_ms = t_boot.elapsed().as_secs_f64() * 1000.0;
+
+    if cfg.cold_start_ms >= 300.0 {
+        eprintln!(
+            "warning: cold-start load took {:.2} ms (>= 300 ms target) on backend={}",
+            cfg.cold_start_ms,
+            active_simd_backend_name()
+        );
+    }
+
+    run_serve(model, atlas, cfg)
+}
+
+/// Extract optional `--threads <N>` from raw CLI arguments so all subcommands default cleanly
+/// to `default_worker_threads() = max(1, available_parallelism - 1)` without freezing UI.
+fn extract_threads_flag(raw_args: &[String]) -> Result<(usize, Vec<String>), String> {
+    let mut threads = default_worker_threads();
+    let mut filtered = Vec::with_capacity(raw_args.len());
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        if raw_args[i] == "--threads" {
+            let t = parse_usize_arg(raw_args, i, "--threads")?;
+            if t == 0 {
+                return Err("--threads must be >= 1".to_string());
+            }
+            threads = t;
+            i += 2;
+        } else {
+            filtered.push(raw_args[i].clone());
+            i += 1;
+        }
+    }
+    Ok((threads, filtered))
+}
+
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
+    let raw_args: Vec<String> = env::args().collect();
+    if raw_args.len() < 2 {
         print_usage();
         process::exit(1);
     }
 
-    let result = match args[1].as_str() {
-        "info" => cmd_info(&args[2..]),
-        "verify-smoke" => cmd_verify_smoke(&args[2..]),
-        "bench-bitcos" => cmd_bench_bitcos(&args[2..]),
-        "bench-loopmax" => cmd_bench_loopmax(&args[2..]),
-        "atlas-bench" => cmd_atlas_bench(&args[2..]),
-        "infer" => cmd_infer(&args[2..]),
+    let (threads, sub_args) = match extract_threads_flag(&raw_args[1..]) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("error: {}", err);
+            process::exit(1);
+        }
+    };
+    if sub_args.is_empty() {
+        print_usage();
+        process::exit(1);
+    }
+
+    configure_rayon_pool(threads);
+
+    let result = match sub_args[0].as_str() {
+        "info" => cmd_info(&sub_args[1..]),
+        "verify-smoke" => cmd_verify_smoke(&sub_args[1..]),
+        "bench-bitcos" => cmd_bench_bitcos(&sub_args[1..]),
+        "bench-loopmax" => cmd_bench_loopmax(&sub_args[1..]),
+        "atlas-bench" => cmd_atlas_bench(&sub_args[1..]),
+        "infer" => cmd_infer(&sub_args[1..]),
+        "serve" | "--serve" => cmd_serve(&sub_args[1..], threads),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())

@@ -1,0 +1,97 @@
+{# Canonical ChatML + Thinking + OpenAI Tool-Calling Template for PFR-T-Apex-3B #}
+{# Maintainer: l4rp7 | Tokens: <|im_start|>, <|im_end|>, <think>, </think>, <tool_call>, </tool_call>, <tool_response>, </tool_response> #}
+{%- set ns = namespace(last_user_idx=-1, last_user_text='', thinking_enabled=(enable_thinking if enable_thinking is defined else true)) -%}
+{%- for msg in messages -%}
+    {%- if msg['role'] == 'user' -%}
+        {%- set ns.last_user_idx = loop.index0 -%}
+        {%- if msg.get('content') is string -%}
+            {%- set ns.last_user_text = msg['content'] -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if '/no_think' in ns.last_user_text -%}
+    {%- set ns.thinking_enabled = false -%}
+{%- elif '/think' in ns.last_user_text -%}
+    {%- set ns.thinking_enabled = true -%}
+{%- endif -%}
+{%- set has_system = (messages | length > 0 and messages[0]['role'] == 'system') -%}
+{%- if tools is defined and tools is not none and (tools | length > 0) -%}
+    {{- '<|im_start|>system\n' -}}
+    {%- if has_system -%}
+        {{- messages[0]['content'] + '\n\n' -}}
+    {%- else -%}
+        {{- 'You are PFR-T-Apex-3B, a precise and helpful assistant.\n\n' -}}
+    {%- endif -%}
+    {{- '# Tools\n\nYou may call one or more functions to assist with the user query.\n\n' -}}
+    {{- 'You are provided with function signatures within <tools></tools> XML tags:\n<tools>' -}}
+    {%- for tool in tools -%}
+        {{- '\n' -}}
+        {{- tool | tojson -}}
+    {%- endfor -%}
+    {{- '\n</tools>\n\n' -}}
+    {{- 'For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n' -}}
+    {{- '<tool_call>\n{"name": <function-name>, "arguments": <args-json-object>}\n</tool_call><|im_end|>\n' -}}
+{%- elif has_system -%}
+    {{- '<|im_start|>system\n' + messages[0]['content'] + '<|im_end|>\n' -}}
+{%- endif -%}
+{%- for message in messages -%}
+    {%- if loop.first and message['role'] == 'system' -%}
+    {%- elif message['role'] == 'user' -%}
+        {{- '<|im_start|>user\n' + (message['content'] if message.get('content') is not none else '') + '<|im_end|>\n' -}}
+    {%- elif message['role'] == 'assistant' -%}
+        {%- set raw_content = message['content'] if message.get('content') is not none else '' -%}
+        {%- set reasoning = message['reasoning_content'] if (message.get('reasoning_content') is defined and message.get('reasoning_content') is not none) else '' -%}
+        {%- if loop.index0 < ns.last_user_idx -%}
+            {# Strip prior assistant <think>...</think> blocks from multi-turn history #}
+            {%- if '</think>' in raw_content -%}
+                {%- set clean_content = raw_content.split('</think>')[-1].lstrip('\n') -%}
+            {%- else -%}
+                {%- set clean_content = raw_content -%}
+            {%- endif -%}
+            {{- '<|im_start|>assistant\n' + clean_content -}}
+            {%- set emitted_text = (clean_content | length > 0) -%}
+        {%- else -%}
+            {%- if reasoning | length > 0 and '<think>' not in raw_content -%}
+                {{- '<|im_start|>assistant\n<think>\n' + reasoning.strip('\n') + '\n</think>\n' + raw_content.lstrip('\n') -}}
+                {%- set emitted_text = true -%}
+            {%- else -%}
+                {{- '<|im_start|>assistant\n' + raw_content -}}
+                {%- set emitted_text = (raw_content | length > 0) -%}
+            {%- endif -%}
+        {%- endif -%}
+        {%- if message.get('tool_calls') is defined and message.get('tool_calls') is not none and (message['tool_calls'] | length > 0) -%}
+            {%- for tool_call in message['tool_calls'] -%}
+                {%- if emitted_text or not loop.first -%}
+                    {{- '\n' -}}
+                {%- endif -%}
+                {%- set fn = tool_call['function'] if tool_call.get('function') is defined else tool_call -%}
+                {{- '<tool_call>\n{"name": ' -}}
+                {{- fn['name'] | tojson -}}
+                {{- ', "arguments": ' -}}
+                {%- if fn['arguments'] is string -%}
+                    {{- fn['arguments'] -}}
+                {%- else -%}
+                    {{- fn['arguments'] | tojson -}}
+                {%- endif -%}
+                {{- '}\n</tool_call>' -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '<|im_end|>\n' -}}
+    {%- elif message['role'] == 'tool' -%}
+        {%- if loop.first or messages[loop.index0 - 1]['role'] != 'tool' -%}
+            {{- '<|im_start|>user' -}}
+        {%- endif -%}
+        {{- '\n<tool_response>\n' + (message['content'] if message.get('content') is not none else '') + '\n</tool_response>' -}}
+        {%- if loop.last or messages[loop.index0 + 1]['role'] != 'tool' -%}
+            {{- '<|im_end|>\n' -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+    {%- if ns.thinking_enabled -%}
+        {{- '<think>\n' -}}
+    {%- else -%}
+        {{- '<think>\n\n</think>\n' -}}
+    {%- endif -%}
+{%- endif -%}
