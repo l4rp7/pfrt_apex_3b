@@ -20,6 +20,12 @@ Single-Lineage & Zero-Contamination Role:
        OpenMathReasoning TIR-math (with compact CoT condensation fixing Acc2's 87% codeforces
        drop), and 2,000 explicit `answerable: false` OOD abstention pairs, GPU-judged by
        frozen `Qwen/Qwen2.5-3B-Instruct` FP16 (`9.68 GiB` VRAM on P100).
+    3. `stage2_vibecoder_v2.jsonl.gz` (~26 MB, Phase 4 pure CPU after GPU unload):
+       10,000-15,000 (default 12,500) statically verified 5-Slice Vibe-Coder, Web Design,
+       2D Canvas Physics/Games, Layered SVG & 3D Three.js r160+ traces curated via
+       `python/apex/vibecoder_trace_curator.py` with Hard Visual Anti-Slop Gate and
+       SHA-256 + 8-gram eval decontamination (`est_total_hours <= 4.5h`, `<14.5 GiB` VRAM,
+       `~9.99 GiB <= 20 GB` Kaggle output cap).
 """
 
 from __future__ import annotations
@@ -48,8 +54,12 @@ import numpy as np
 OUT_DIR = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path("./acc1_upgrade_out")
 
 # Budgets (strictly within Account 1 ~7.56h quota, P100 <14.5 GiB VRAM, Kaggle 20 GB output cap)
-MAX_RUN_HOURS = float(os.environ.get("MAX_RUN_HOURS", "4.0"))
+MAX_RUN_HOURS = float(os.environ.get("MAX_RUN_HOURS", "4.5"))
 VISION_BUDGET_HOURS = float(os.environ.get("VISION_BUDGET_HOURS", "1.9"))
+VIBECODER_TARGET_TRACES = int(os.environ.get("VIBECODER_TARGET_TRACES", "12500"))
+VIBECODER_MIN_TRACES = 10000
+VIBECODER_MAX_TRACES = 15000
+VIBECODER_BUDGET_HOURS = float(os.environ.get("VIBECODER_BUDGET_HOURS", "0.65"))
 MAX_VISION_TILES = int(os.environ.get("MAX_VISION_TILES", "24000"))
 MAX_VISION_GIB = float(os.environ.get("MAX_VISION_GIB", "10.5"))
 VISION_PATCH_TOKENS = 576
@@ -92,6 +102,21 @@ SLOP_OPENER_RE = re.compile(
 CODE_FENCE_PY_RE = re.compile(r"```(?:python|py)\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 HTML_TAG_CLEAN_RE = re.compile(r"\s+")
+
+
+def _load_vibecoder_curator() -> Any:
+    """Import `vibecoder_trace_curator` from repo `python/apex` regardless of launch directory."""
+    candidates = [
+        Path(__file__).resolve().parent.parent / "python" / "apex",
+        Path.cwd() / "python" / "apex",
+        Path("/kaggle/working/pfrt_apex_3b/python/apex"),
+    ]
+    for cand in candidates:
+        if cand.is_dir() and str(cand) not in sys.path:
+            sys.path.insert(0, str(cand))
+    import vibecoder_trace_curator as vtc  # type: ignore
+
+    return vtc
 
 
 def assert_dataset_allowed(dataset_id: str, split: str) -> None:
@@ -262,37 +287,48 @@ def audit_acc1_p100_budgets(
     extra_vision_tiles: int = MAX_VISION_TILES,
     total_traces: int = 58000,
     judge_candidates: int = MAX_JUDGE_CANDIDATES,
+    vibecoder_traces: int = VIBECODER_TARGET_TRACES,
 ) -> Dict[str, Any]:
-    """Deterministic P100 VRAM (<14.5 GiB), Kaggle 20 GB output cap, and ~4h wall-time audit."""
+    """Deterministic P100 VRAM (<14.5 GiB), Kaggle 20 GB output cap, and <=4.5h wall-time audit."""
     gib = float(1024 ** 3)
     vision_bin_gib = (extra_vision_tiles * BYTES_PER_TILE) / gib
     vision_idx_gib = (extra_vision_tiles * 650) / gib
     traces_gz_gib = (total_traces * 720) / gib
-    total_out_gib = vision_bin_gib + vision_idx_gib + traces_gz_gib
+    # Phase 4 Vibe-Coder traces (HTML/Three.js/Canvas/SVG/FastAPI gzipped ~2,200 B/trace)
+    vibecoder_gz_gib = (vibecoder_traces * 2200) / gib
+    total_out_gib = vision_bin_gib + vision_idx_gib + traces_gz_gib + vibecoder_gz_gib
 
     # Phase 1 P100 VRAM: SigLIP-Base FP16 (0.17) + bs=32 ViT acts (1.85) + CUDA (0.90) = 2.92 GiB
     p100_phase1_vram = 2.92
     # Phase 3 P100 VRAM (after unloading SigLIP): Qwen2.5-3B FP16 (6.18) + bs=16 len=512 (2.40) + CUDA (1.10) = 9.68 GiB
     p100_phase3_vram = 9.68
+    # Phase 4 P100 VRAM (after unloading Qwen2.5-3B): pure CPU static AST/XML/HTML/Anti-Slop verification
+    p100_phase4_vram = 0.0
 
     est_vision_h = (extra_vision_tiles / 16006.0) * 0.65 * 1.25
     est_text_h = (total_traces / 25000.0) * 0.35
     est_judge_h = (judge_candidates / 20000.0) * 0.45
-    est_total_h = est_vision_h + est_text_h + est_judge_h
+    est_vibecoder_h = (vibecoder_traces / 12500.0) * 0.45
+    est_total_h = est_vision_h + est_text_h + est_judge_h + est_vibecoder_h
 
     return {
         "bytes_per_tile": BYTES_PER_TILE,
         "vision_bin_gib": round(vision_bin_gib, 3),
+        "vibecoder_target_traces": int(vibecoder_traces),
+        "vibecoder_gz_gib": round(vibecoder_gz_gib, 4),
         "total_output_gib": round(total_out_gib, 3),
         "kaggle_20gb_cap_gib": 18.626,
         "disk_headroom_gib": round(18.626 - total_out_gib, 3),
         "fits_kaggle_20gb": bool(total_out_gib < 16.0),
         "p100_phase1_vram_gib": p100_phase1_vram,
         "p100_phase3_vram_gib": p100_phase3_vram,
+        "p100_phase4_vram_gib": p100_phase4_vram,
         "p100_hard_limit_gib": 14.5,
-        "fits_p100_vram": bool(p100_phase1_vram < 14.5 and p100_phase3_vram < 14.5),
+        "fits_p100_vram": bool(p100_phase1_vram < 14.5 and p100_phase3_vram < 14.5 and p100_phase4_vram < 14.5),
+        "est_vibecoder_hours": round(est_vibecoder_h, 2),
         "est_total_hours": round(est_total_h, 2),
         "max_run_hours": MAX_RUN_HOURS,
+        "fits_acc1_time_budget": bool(est_total_h <= 4.5),
     }
 
 
@@ -353,6 +389,31 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
     ood_ok = bool(len(ood_sample) == 64 and all((not r["answerable"]) and r["pillar"] == "omniscience_abstain" for r in ood_sample))
     budgets = audit_acc1_p100_budgets()
 
+    # 6. Verify Phase 4 Vibe-Coder, Web Design & 3D Three.js 5-Slice Curator
+    vtc = _load_vibecoder_curator()
+    vc_res = vtc.run_self_test()
+    vc_sources_ok = True
+    for ds_id, _cfg, sp, _slices in vtc.HF_VIBECODER_SOURCES:
+        try:
+            assert_dataset_allowed(ds_id, sp)
+        except ValueError:
+            vc_sources_ok = False
+    vc_quotas = vtc.compute_slice_quotas(VIBECODER_TARGET_TRACES, enforce_range=True)
+    vibecoder_5slice = {
+        "passed": bool(vc_res.get("passed", False) and vc_sources_ok and sum(vc_quotas.values()) == VIBECODER_TARGET_TRACES),
+        "output_file": "stage2_vibecoder_v2.jsonl.gz",
+        "target_traces": VIBECODER_TARGET_TRACES,
+        "slice_quotas": vc_quotas,
+        "golden_accept_rate": vc_res.get("golden_accept_rate"),
+        "golden_per_slice": vc_res.get("golden_per_slice"),
+        "adversarial_reject_rate": vc_res.get("adversarial_reject_rate"),
+        "adversarial_rejected": vc_res.get("adversarial_rejected"),
+        "decontamination_hashes": vc_res.get("decontamination", {}).get("eval_hashes"),
+        "decontamination_shingles_8": vc_res.get("decontamination", {}).get("eval_shingles_8"),
+        "hf_sources_zero_contamination_ok": vc_sources_ok,
+        "gzip_roundtrip_rows": vc_res.get("gzip_roundtrip_rows"),
+    }
+
     passed = bool(
         blocked_ok
         and allowed_ok
@@ -365,6 +426,8 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
         and ood_ok
         and budgets["fits_kaggle_20gb"]
         and budgets["fits_p100_vram"]
+        and budgets["fits_acc1_time_budget"]
+        and vibecoder_5slice["passed"]
     )
     return {
         "mode": "dry_run",
@@ -377,6 +440,7 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
         "ast_strict_ok": ast_good_ok and ast_bad_rejected,
         "bash_verify_ok": bash_ok,
         "ood_abstain_ok": ood_ok,
+        "vibecoder_5slice": vibecoder_5slice,
         "budgets": budgets,
         "elapsed_s": round(time.perf_counter() - t0, 4),
     }
@@ -847,7 +911,7 @@ def run_p100_upgrade(args: argparse.Namespace) -> None:
     # =========================================================================
     judge_kept = 0
     judge_scores_all: List[float] = []
-    if judge_pool and elapsed_h() < MAX_RUN_HOURS - 0.20:
+    if judge_pool and elapsed_h() < MAX_RUN_HOURS - VIBECODER_BUDGET_HOURS:
         judge_id = "Qwen/Qwen2.5-3B-Instruct"
         print(f"[Judge P100] Loading {judge_id} FP16 to score {len(judge_pool):,} candidates...", flush=True)
         try:
@@ -865,7 +929,7 @@ def run_p100_upgrade(args: argparse.Namespace) -> None:
             scored: List[Tuple[float, str, str, str, str]] = []
             j_bs = 16
             for st in range(0, len(judge_pool), j_bs):
-                if elapsed_h() >= MAX_RUN_HOURS - 0.10:
+                if elapsed_h() >= MAX_RUN_HOURS - VIBECODER_BUDGET_HOURS:
                     break
                 chunk = judge_pool[st : st + j_bs]
                 prompts = [
@@ -908,7 +972,7 @@ def run_p100_upgrade(args: argparse.Namespace) -> None:
             if _add_direct(pil, src, p, r):
                 judge_kept += 1
 
-    # Write final compressed JSONL.GZ + manifest
+    # Write Phase 2/3 compressed JSONL.GZ
     out_gz = OUT_DIR / "stage2_v3_coding_terminal_math_55k.jsonl.gz"
     with gzip.open(out_gz, "wt", encoding="utf-8") as gz:
         for rec in records:
@@ -918,8 +982,35 @@ def run_p100_upgrade(args: argparse.Namespace) -> None:
     for rec in records:
         pillar_counts[rec["pillar"]] = pillar_counts.get(rec["pillar"], 0) + 1
 
+    # =========================================================================
+    # PHASE 4: Vibe-Coder, Web Design & 3D Three.js 5-Slice Curation (10K-15K)
+    # =========================================================================
+    vtc = _load_vibecoder_curator()
+    for ds_id, _cfg, sp, _slices in vtc.HF_VIBECODER_SOURCES:
+        assert_dataset_allowed(ds_id, sp)
+    vc_target = max(VIBECODER_MIN_TRACES, min(VIBECODER_MAX_TRACES, VIBECODER_TARGET_TRACES))
+    vc_out_gz = OUT_DIR / "stage2_vibecoder_v2.jsonl.gz"
+    vc_remaining_h = max(0.05, min(VIBECODER_BUDGET_HOURS, MAX_RUN_HOURS - elapsed_h() - 0.05))
+    print(
+        f"[Phase 4 VibeCoder] Curating up to {vc_target:,} 5-slice traces -> {vc_out_gz.name} "
+        f"(budget={vc_remaining_h:.2f}h, CPU static verifiers)...",
+        flush=True,
+    )
+    vc_stats = vtc.curate_vibecoder_dataset(
+        out_path=vc_out_gz,
+        target_total=vc_target,
+        enforce_target_range=True,
+        live_hf=True,
+        max_hours=vc_remaining_h,
+    )
+    print(
+        f"[Phase 4 VibeCoder] Completed: {vc_stats['verified_written']:,} verified traces "
+        f"({vc_stats['size_mb']:.2f} MB) | slices={vc_stats['slice_counts']}",
+        flush=True,
+    )
+
     manifest = {
-        "schema": "pfrt_apex_3b_acc1_p100_upgrade_v1",
+        "schema": "pfrt_apex_3b_acc1_p100_upgrade_v2",
         "zero_contamination_verified": True,
         "blocked_eval_datasets": sorted(BLOCKED_EVAL_DATASETS),
         "vision_siglip_bank_v2_extra": {
@@ -940,6 +1031,17 @@ def run_p100_upgrade(args: argparse.Namespace) -> None:
             "gpu_judge_scored": len(judge_scores_all),
             "gpu_judge_mean": round(float(np.mean(judge_scores_all)), 3) if judge_scores_all else None,
             "gpu_judge_kept": judge_kept,
+        },
+        "stage2_vibecoder_v2": {
+            "file": vc_out_gz.name,
+            "size_mb": vc_stats["size_mb"],
+            "target_total": vc_stats["target_total"],
+            "verified_written": vc_stats["verified_written"],
+            "slice_counts": vc_stats["slice_counts"],
+            "rejected_counts": vc_stats["rejected_counts"],
+            "decontamination_hashes": vc_stats["decontamination_hashes"],
+            "decontamination_shingles_8": vc_stats["decontamination_shingles"],
+            "mean_est_tokens": vc_stats["mean_est_tokens"],
         },
         "total_elapsed_h": round(elapsed_h(), 3),
     }

@@ -45,7 +45,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -1193,6 +1193,438 @@ class ReasoningBudgetPacer:
 
 
 # ============================================================================
+# 5B. Stage 6 Closed-Loop Visual TTT (Render -> Inspect -> Repair w/ SigLIP)
+# ============================================================================
+
+SIGLIP_VISION_SIDE_MB: float = 76.46
+
+
+@dataclasses.dataclass(frozen=True)
+class VisualRepairConfig:
+    """Bounded configuration for Stage 6 closed-loop visual test-time repair."""
+
+    max_rounds: int = 3
+    siglip_anomaly_threshold: float = 0.25
+    max_aesthetic_slop: float = 0.25
+    max_layout_overflow_px: float = 4.0
+    min_motion_delta: float = 0.01
+    expect_animation: bool = False
+    max_total_latency_ms: float = 6000.0
+    max_repair_tokens: int = 4096
+    siglip_vision_budget_mb: float = SIGLIP_VISION_SIDE_MB
+
+
+@dataclasses.dataclass(frozen=True)
+class VisualRenderSignals:
+    """Telemetry bundle fusing 76.46 MB SigLIP visual anomaly + headless browser signals."""
+
+    siglip_anomaly_score: float = 0.0  # in [0, 1], higher = visual defect/blank/clipped/slop
+    console_errors: int = 0
+    uncaught_exceptions: int = 0
+    motion_delta: float = 0.0
+    layout_overflow_px: float = 0.0
+    aesthetic_slop_score: float = 0.0
+    is_blank: bool = False
+    static_verified_pass: bool = True
+    craft_score: Optional[float] = None
+    render_latency_ms: float = 0.0
+    error_messages: Tuple[str, ...] = ()
+
+    @classmethod
+    def from_any(cls, obj: Union["VisualRenderSignals", Mapping[str, Any]]) -> "VisualRenderSignals":
+        if isinstance(obj, cls):
+            return obj
+        ce_raw = obj.get("console_errors", 0)
+        ce = len(ce_raw) if isinstance(ce_raw, (list, tuple)) else int(ce_raw or 0)
+        ue_raw = obj.get("uncaught_exceptions", obj.get("page_errors", 0))
+        ue = len(ue_raw) if isinstance(ue_raw, (list, tuple)) else int(ue_raw or 0)
+        err_msgs_raw = obj.get("error_messages", ())
+        if isinstance(err_msgs_raw, (list, tuple)):
+            err_msgs = tuple(str(x) for x in err_msgs_raw[:6])
+        elif err_msgs_raw:
+            err_msgs = (str(err_msgs_raw),)
+        else:
+            err_msgs = ()
+        craft_raw = obj.get("craft_score", None)
+        return cls(
+            siglip_anomaly_score=max(0.0, min(1.0, float(obj.get("siglip_anomaly_score", 0.0) or 0.0))),
+            console_errors=max(0, ce),
+            uncaught_exceptions=max(0, ue),
+            motion_delta=max(0.0, float(obj.get("motion_delta", obj.get("pixel_diff", 0.0)) or 0.0)),
+            layout_overflow_px=max(0.0, float(obj.get("layout_overflow_px", obj.get("horizontal_overflow_px", 0.0)) or 0.0)),
+            aesthetic_slop_score=max(0.0, min(1.0, float(obj.get("aesthetic_slop_score", 0.0) or 0.0))),
+            is_blank=bool(obj.get("is_blank", obj.get("blank_screenshot", False))),
+            static_verified_pass=bool(obj.get("static_verified_pass", obj.get("verified_pass", True))),
+            craft_score=None if craft_raw is None else max(0.0, min(1.0, float(craft_raw))),
+            render_latency_ms=max(0.0, float(obj.get("render_latency_ms", obj.get("latency_ms", 0.0)) or 0.0)),
+            error_messages=err_msgs,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class VisualRepairRound:
+    """Per-round diagnostic record emitted by `VisualRenderRepairLoop`."""
+
+    round_idx: int
+    verified_pass: bool
+    siglip_gate_passed: bool
+    quality_score: float
+    siglip_anomaly_score: float
+    console_errors: int
+    uncaught_exceptions: int
+    motion_delta: float
+    layout_overflow_px: float
+    aesthetic_slop_score: float
+    defects: Tuple[str, ...]
+    repair_directive: str
+    latency_ms: float
+    tokens_used: int
+    accepted_as_best: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = dataclasses.asdict(self)
+        d["defects"] = list(self.defects)
+        return d
+
+
+@dataclasses.dataclass(frozen=True)
+class VisualRepairTrace:
+    """Complete closed-loop visual repair trace with monotonic best-candidate selection."""
+
+    passed: bool
+    final_candidate: str
+    best_round: int
+    best_quality_score: float
+    rounds_executed: int
+    repairs_used: int
+    rolled_back: bool
+    stop_reason: str
+    total_tokens: int
+    total_latency_ms: float
+    initial_siglip_anomaly: float
+    final_siglip_anomaly: float
+    siglip_vision_budget_mb: float
+    rounds: Tuple[VisualRepairRound, ...]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "final_candidate": self.final_candidate,
+            "best_round": self.best_round,
+            "best_quality_score": self.best_quality_score,
+            "rounds_executed": self.rounds_executed,
+            "repairs_used": self.repairs_used,
+            "rolled_back": self.rolled_back,
+            "stop_reason": self.stop_reason,
+            "total_tokens": self.total_tokens,
+            "total_latency_ms": self.total_latency_ms,
+            "initial_siglip_anomaly": self.initial_siglip_anomaly,
+            "final_siglip_anomaly": self.final_siglip_anomaly,
+            "siglip_vision_budget_mb": self.siglip_vision_budget_mb,
+            "rounds": [r.to_dict() for r in self.rounds],
+        }
+
+
+class VisualRenderRepairLoop:
+    """Stage 6 closed-loop `render -> inspect -> repair` visual TTT controller.
+
+    Fuses the `76.46 MB` SigLIP visual anomaly score (`siglip_anomaly_score in [0, 1]`)
+    with headless-browser runtime telemetry (`console_errors`, `uncaught_exceptions`,
+    `motion_delta`, `layout_overflow_px`, `aesthetic_slop_score`). Enforces:
+      - Bounded repair rounds (`max_rounds=3`) plus latency & `ReasoningBudgetPacer` caps.
+      - Early exit strictly when BOTH `verified_pass` AND `siglip_anomaly_score <= threshold`.
+      - Targeted diagnostic repair directives per defect class (console, layout, motion, aesthetic, visual).
+      - Monotonic best-candidate tracking so a degraded repair round NEVER regresses an earlier best render.
+    """
+
+    siglip_vision_budget_mb: float = SIGLIP_VISION_SIDE_MB
+
+    def __init__(self, cfg: VisualRepairConfig = VisualRepairConfig()) -> None:
+        self.cfg = cfg
+
+    def evaluate_signals(
+        self,
+        raw_signals: Union[VisualRenderSignals, Mapping[str, Any]],
+    ) -> Tuple[bool, bool, float, Tuple[str, ...], str]:
+        """Evaluate visual + runtime signals and emit `(verified_pass, siglip_ok, quality_score, defects, directive)`."""
+        s = VisualRenderSignals.from_any(raw_signals)
+        defects: List[str] = []
+        directives: List[str] = []
+
+        if s.is_blank:
+            defects.append("blank_render")
+            directives.append(
+                "CRITICAL VISUAL: Rendered frame is blank; ensure root container mounts visible geometry/content "
+                "with non-zero canvas/viewport dimensions and contrasting foreground colors."
+            )
+        if s.console_errors > 0:
+            defects.append(f"console_errors:{s.console_errors}")
+            msg_hint = f" ({'; '.join(s.error_messages[:2])})" if s.error_messages else ""
+            directives.append(
+                f"CONSOLE: Fix all {s.console_errors} browser console error(s){msg_hint}; verify DOM selectors, "
+                "module imports, and WebGL/Canvas initialization."
+            )
+        if s.uncaught_exceptions > 0:
+            defects.append(f"uncaught_exceptions:{s.uncaught_exceptions}")
+            directives.append(
+                f"RUNTIME EXCEPTION: Eliminate {s.uncaught_exceptions} uncaught page exception(s) with valid "
+                "null guards, bounds checks, and clean event wiring."
+            )
+        if s.layout_overflow_px > self.cfg.max_layout_overflow_px:
+            defects.append(f"layout_overflow:{s.layout_overflow_px:.1f}px")
+            directives.append(
+                f"LAYOUT OVERFLOW: Eliminate {s.layout_overflow_px:.1f}px horizontal/viewport overflow using "
+                "`box-sizing: border-box`, `max-width: 100%`, responsive grid tracks, and clean canvas sizing."
+            )
+        if self.cfg.expect_animation and s.motion_delta < self.cfg.min_motion_delta:
+            defects.append(f"frozen_motion:{s.motion_delta:.4f}")
+            directives.append(
+                f"MOTION: Frame delta ({s.motion_delta:.4f}) is below minimum ({self.cfg.min_motion_delta:.4f}); "
+                "start and advance the `requestAnimationFrame` update loop continuously."
+            )
+        if s.aesthetic_slop_score > self.cfg.max_aesthetic_slop:
+            defects.append(f"aesthetic_slop:{s.aesthetic_slop_score:.3f}")
+            directives.append(
+                f"AESTHETIC ANTI-SLOP: Reduce aesthetic slop ({s.aesthetic_slop_score:.2f}) by replacing generic "
+                "purple-on-dark-slate gradients, buzzword copy, and inert buttons with cohesive CSS custom "
+                "properties, intentional typography, and real interactive state."
+            )
+        if s.siglip_anomaly_score > self.cfg.siglip_anomaly_threshold:
+            defects.append(f"siglip_visual_anomaly:{s.siglip_anomaly_score:.3f}")
+            directives.append(
+                f"SIGLIP VISUAL ANOMALY ({s.siglip_anomaly_score:.2f} > {self.cfg.siglip_anomaly_threshold:.2f}): "
+                "Inspect and fix clipped elements, occluded text, broken camera framing, low contrast, or "
+                "collapsed layout regions."
+            )
+        if not s.static_verified_pass:
+            defects.append("static_verification_failed")
+            directives.append(
+                "STRUCTURE: Fix syntax balance, missing required features, or placeholder/stub markers."
+            )
+
+        siglip_gate_passed = (not s.is_blank) and (s.siglip_anomaly_score <= self.cfg.siglip_anomaly_threshold)
+        runtime_ok = (
+            (not s.is_blank)
+            and s.console_errors == 0
+            and s.uncaught_exceptions == 0
+            and s.layout_overflow_px <= self.cfg.max_layout_overflow_px
+            and ((not self.cfg.expect_animation) or s.motion_delta >= self.cfg.min_motion_delta)
+            and s.aesthetic_slop_score <= self.cfg.max_aesthetic_slop
+            and s.static_verified_pass
+        )
+        verified_pass = bool(runtime_ok and siglip_gate_passed)
+
+        # Deterministic composite quality score in [0, 1] for monotonic candidate ranking
+        if s.is_blank:
+            q_score = 0.0
+        else:
+            err_pen = min(1.0, 0.30 * s.console_errors + 0.45 * s.uncaught_exceptions)
+            ov_pen = min(1.0, max(0.0, s.layout_overflow_px - self.cfg.max_layout_overflow_px) / 80.0)
+            motion_term = 1.0 if (not self.cfg.expect_animation) else min(1.0, s.motion_delta / max(self.cfg.min_motion_delta, 1e-6))
+            siglip_term = 1.0 - s.siglip_anomaly_score
+            slop_term = 1.0 - s.aesthetic_slop_score
+            runtime_term = max(0.0, 1.0 - err_pen - 0.5 * ov_pen)
+            base_q = (
+                0.35 * siglip_term
+                + 0.30 * runtime_term
+                + 0.20 * slop_term
+                + 0.15 * motion_term
+            )
+            if s.craft_score is not None:
+                base_q = 0.75 * base_q + 0.25 * s.craft_score
+            if not s.static_verified_pass:
+                base_q *= 0.45
+            q_score = max(0.0, min(1.0, base_q))
+
+        directive_str = " | ".join(directives) if directives else "PASS: No visual or runtime defects detected."
+        return verified_pass, siglip_gate_passed, round(q_score, 6), tuple(defects), directive_str
+
+    @staticmethod
+    def _is_better_candidate(
+        cand_pass: bool,
+        cand_score: float,
+        cand_siglip: float,
+        best_pass: bool,
+        best_score: float,
+        best_siglip: float,
+    ) -> bool:
+        if cand_pass and not best_pass:
+            return True
+        if best_pass and not cand_pass:
+            return False
+        if cand_score > best_score + 1e-6:
+            return True
+        if abs(cand_score - best_score) <= 1e-6 and cand_siglip < best_siglip - 1e-6:
+            return True
+        return False
+
+    def run(
+        self,
+        initial_candidate: str,
+        inspect_fn: Callable[[str], Union[VisualRenderSignals, Mapping[str, Any]]],
+        repair_fn: Callable[[str, str, VisualRepairRound, int], Tuple[str, int]],
+        initial_tokens: int = 0,
+        budget_pacer: Optional[ReasoningBudgetPacer] = None,
+        difficulty_score: float = 0.5,
+        max_rounds: Optional[int] = None,
+    ) -> VisualRepairTrace:
+        """Execute bounded closed-loop visual repair with monotonic non-regression selection."""
+        eff_max_rounds = max(0, int(self.cfg.max_rounds if max_rounds is None else min(max_rounds, self.cfg.max_rounds)))
+        total_tokens = max(0, int(initial_tokens))
+        repair_tokens_spent = 0
+        total_latency_ms = 0.0
+        rounds_log: List[VisualRepairRound] = []
+
+        # Round 0: render & inspect initial candidate
+        t0 = time.perf_counter()
+        raw0 = inspect_fn(initial_candidate)
+        sig0 = VisualRenderSignals.from_any(raw0)
+        lat0 = round((time.perf_counter() - t0) * 1000.0 + sig0.render_latency_ms, 3)
+        total_latency_ms += lat0
+
+        vpass0, sig_ok0, q0, defects0, dir0 = self.evaluate_signals(sig0)
+        r0 = VisualRepairRound(
+            round_idx=0,
+            verified_pass=vpass0,
+            siglip_gate_passed=sig_ok0,
+            quality_score=q0,
+            siglip_anomaly_score=round(sig0.siglip_anomaly_score, 6),
+            console_errors=sig0.console_errors,
+            uncaught_exceptions=sig0.uncaught_exceptions,
+            motion_delta=round(sig0.motion_delta, 6),
+            layout_overflow_px=round(sig0.layout_overflow_px, 3),
+            aesthetic_slop_score=round(sig0.aesthetic_slop_score, 6),
+            defects=defects0,
+            repair_directive=dir0,
+            latency_ms=lat0,
+            tokens_used=0,
+            accepted_as_best=True,
+        )
+        rounds_log.append(r0)
+
+        best_cand = initial_candidate
+        best_round = 0
+        best_pass = vpass0
+        best_score = q0
+        best_siglip = sig0.siglip_anomaly_score
+        best_round_obj = r0
+        repairs_used = 0
+        stop_reason = "max_rounds_reached"
+
+        if vpass0 and sig_ok0:
+            stop_reason = "initial_visual_pass"
+            return VisualRepairTrace(
+                passed=True,
+                final_candidate=best_cand,
+                best_round=0,
+                best_quality_score=round(best_score, 6),
+                rounds_executed=1,
+                repairs_used=0,
+                rolled_back=False,
+                stop_reason=stop_reason,
+                total_tokens=total_tokens,
+                total_latency_ms=round(total_latency_ms, 3),
+                initial_siglip_anomaly=round(sig0.siglip_anomaly_score, 6),
+                final_siglip_anomaly=round(best_siglip, 6),
+                siglip_vision_budget_mb=self.cfg.siglip_vision_budget_mb,
+                rounds=tuple(rounds_log),
+            )
+
+        # Apply budget pacer ceiling before repair loop
+        if budget_pacer is not None:
+            pace0 = budget_pacer.evaluate(total_tokens)
+            if pace0.phase == "force_commit":
+                eff_max_rounds = 0
+                stop_reason = "budget_pacer_force_commit"
+            elif pace0.phase == "converge":
+                caps = budget_pacer.allocate_caps(total_tokens, difficulty_score=difficulty_score)
+                eff_max_rounds = min(eff_max_rounds, caps.max_repairs)
+                if eff_max_rounds == 0:
+                    stop_reason = "budget_pacer_cap_reached"
+            else:
+                caps = budget_pacer.allocate_caps(total_tokens, difficulty_score=difficulty_score)
+                if caps.max_repairs <= 1:
+                    eff_max_rounds = min(eff_max_rounds, caps.max_repairs)
+
+        for r_idx in range(1, eff_max_rounds + 1):
+            if budget_pacer is not None and budget_pacer.evaluate(total_tokens).phase == "force_commit":
+                stop_reason = "budget_pacer_force_commit"
+                break
+            if total_latency_ms >= self.cfg.max_total_latency_ms:
+                stop_reason = "latency_budget_exceeded"
+                break
+            if repair_tokens_spent >= self.cfg.max_repair_tokens:
+                stop_reason = "repair_token_budget_exceeded"
+                break
+
+            tr = time.perf_counter()
+            next_cand, patch_toks = repair_fn(best_cand, best_round_obj.repair_directive, best_round_obj, r_idx)
+            patch_toks_int = max(0, int(patch_toks))
+            total_tokens += patch_toks_int
+            repair_tokens_spent += patch_toks_int
+            repairs_used += 1
+
+            raw_r = inspect_fn(next_cand)
+            sig_r = VisualRenderSignals.from_any(raw_r)
+            lat_r = round((time.perf_counter() - tr) * 1000.0 + sig_r.render_latency_ms, 3)
+            total_latency_ms += lat_r
+
+            vpass_r, sig_ok_r, q_r, defects_r, dir_r = self.evaluate_signals(sig_r)
+            accepted = self._is_better_candidate(
+                vpass_r, q_r, sig_r.siglip_anomaly_score,
+                best_pass, best_score, best_siglip,
+            )
+            round_obj = VisualRepairRound(
+                round_idx=r_idx,
+                verified_pass=vpass_r,
+                siglip_gate_passed=sig_ok_r,
+                quality_score=q_r,
+                siglip_anomaly_score=round(sig_r.siglip_anomaly_score, 6),
+                console_errors=sig_r.console_errors,
+                uncaught_exceptions=sig_r.uncaught_exceptions,
+                motion_delta=round(sig_r.motion_delta, 6),
+                layout_overflow_px=round(sig_r.layout_overflow_px, 3),
+                aesthetic_slop_score=round(sig_r.aesthetic_slop_score, 6),
+                defects=defects_r,
+                repair_directive=dir_r,
+                latency_ms=lat_r,
+                tokens_used=patch_toks_int,
+                accepted_as_best=accepted,
+            )
+            rounds_log.append(round_obj)
+
+            if accepted:
+                best_cand = next_cand
+                best_round = r_idx
+                best_pass = vpass_r
+                best_score = q_r
+                best_siglip = sig_r.siglip_anomaly_score
+                best_round_obj = round_obj
+
+            if vpass_r and sig_ok_r:
+                stop_reason = "visual_repaired_pass"
+                break
+
+        rolled_back = bool(best_round != rounds_log[-1].round_idx)
+        return VisualRepairTrace(
+            passed=best_pass,
+            final_candidate=best_cand,
+            best_round=best_round,
+            best_quality_score=round(best_score, 6),
+            rounds_executed=len(rounds_log),
+            repairs_used=repairs_used,
+            rolled_back=rolled_back,
+            stop_reason=stop_reason,
+            total_tokens=total_tokens,
+            total_latency_ms=round(total_latency_ms, 3),
+            initial_siglip_anomaly=round(sig0.siglip_anomaly_score, 6),
+            final_siglip_anomaly=round(best_siglip, 6),
+            siglip_vision_budget_mb=self.cfg.siglip_vision_budget_mb,
+            rounds=tuple(rounds_log),
+        )
+
+
+# ============================================================================
 # 6. Deterministic CPU Self-Test Suite (All 5 Stage 6 Mechanisms + Regressions)
 # ============================================================================
 
@@ -1412,6 +1844,123 @@ def run_self_test() -> Dict[str, Any]:
     assert c_conv.max_k == 6 and c_conv.max_branches == 1 and c_conv.max_repairs == 1
     assert c_force.max_k == 2 and c_force.max_branches == 1 and c_force.max_repairs == 0
 
+    # 6. Stage 6 Closed-Loop Visual TTT (`VisualRenderRepairLoop` w/ 76.46 MB SigLIP signal)
+    vloop = VisualRenderRepairLoop(
+        VisualRepairConfig(
+            max_rounds=3,
+            siglip_anomaly_threshold=0.25,
+            max_aesthetic_slop=0.25,
+            max_layout_overflow_px=4.0,
+            min_motion_delta=0.01,
+            expect_animation=True,
+            max_total_latency_ms=4000.0,
+        )
+    )
+
+    # 6A. Broken-then-repaired pass (console + overflow + frozen motion + SigLIP anomaly -> clean pass in round 2)
+    def _inspect_case_a(cand: str) -> Dict[str, Any]:
+        if cand == "v0_broken":
+            return {
+                "siglip_anomaly_score": 0.78,
+                "console_errors": 2,
+                "uncaught_exceptions": 1,
+                "motion_delta": 0.0,
+                "layout_overflow_px": 42.0,
+                "aesthetic_slop_score": 0.65,
+                "render_latency_ms": 120.0,
+            }
+        if cand == "v1_runtime_fixed":
+            return {
+                "siglip_anomaly_score": 0.44,
+                "console_errors": 0,
+                "uncaught_exceptions": 0,
+                "motion_delta": 0.08,
+                "layout_overflow_px": 2.0,
+                "aesthetic_slop_score": 0.12,
+                "render_latency_ms": 115.0,
+            }
+        return {
+            "siglip_anomaly_score": 0.11,
+            "console_errors": 0,
+            "uncaught_exceptions": 0,
+            "motion_delta": 0.14,
+            "layout_overflow_px": 0.0,
+            "aesthetic_slop_score": 0.04,
+            "render_latency_ms": 110.0,
+        }
+
+    def _repair_case_a(cand: str, directive: str, _prev: VisualRepairRound, r_idx: int) -> Tuple[str, int]:
+        if r_idx == 1:
+            assert "CONSOLE:" in directive and "LAYOUT OVERFLOW:" in directive and "MOTION:" in directive
+            return "v1_runtime_fixed", 180
+        assert "SIGLIP VISUAL ANOMALY" in directive
+        return "v2_clean_pass", 140
+
+    vtrace_a = vloop.run(
+        initial_candidate="v0_broken",
+        inspect_fn=_inspect_case_a,
+        repair_fn=_repair_case_a,
+        initial_tokens=400,
+        budget_pacer=pacer,
+        difficulty_score=0.75,
+    )
+    assert vtrace_a.passed is True and vtrace_a.final_candidate == "v2_clean_pass"
+    assert vtrace_a.repairs_used == 2 and vtrace_a.stop_reason == "visual_repaired_pass"
+    assert vtrace_a.rolled_back is False and vtrace_a.final_siglip_anomaly <= 0.25
+
+    # 6B. Non-regression rollback: round 1 improves cleanly, round 2 degrades -> rolls back to round 1 best!
+    def _inspect_case_b(cand: str) -> Dict[str, Any]:
+        if cand == "b0_weak":
+            return {"siglip_anomaly_score": 0.68, "console_errors": 1, "motion_delta": 0.02, "aesthetic_slop_score": 0.40}
+        if cand == "b1_strong_nonpass":
+            return {"siglip_anomaly_score": 0.30, "console_errors": 0, "motion_delta": 0.09, "aesthetic_slop_score": 0.10}
+        return {"siglip_anomaly_score": 0.85, "console_errors": 3, "uncaught_exceptions": 1, "motion_delta": 0.0, "aesthetic_slop_score": 0.70}
+
+    vtrace_b = vloop.run(
+        initial_candidate="b0_weak",
+        inspect_fn=_inspect_case_b,
+        repair_fn=lambda _c, _d, _r, idx: ("b1_strong_nonpass", 120) if idx == 1 else ("b2_regressed", 120),
+        max_rounds=2,
+    )
+    assert vtrace_b.rolled_back is True and vtrace_b.best_round == 1
+    assert vtrace_b.final_candidate == "b1_strong_nonpass"
+    assert vtrace_b.final_siglip_anomaly == 0.30
+
+    # 6C. Budget cap enforcement (force_commit pacer stops before any repair + latency cap halts loop)
+    vtrace_budget = vloop.run(
+        initial_candidate="v0_broken",
+        inspect_fn=_inspect_case_a,
+        repair_fn=_repair_case_a,
+        initial_tokens=7600,
+        budget_pacer=pacer,
+        difficulty_score=0.80,
+    )
+    assert vtrace_budget.repairs_used == 0 and vtrace_budget.stop_reason == "budget_pacer_force_commit"
+
+    vloop_tight_lat = VisualRenderRepairLoop(VisualRepairConfig(max_rounds=3, max_total_latency_ms=100.0))
+    vtrace_lat = vloop_tight_lat.run(
+        initial_candidate="v0_broken",
+        inspect_fn=_inspect_case_a,
+        repair_fn=_repair_case_a,
+    )
+    assert vtrace_lat.repairs_used == 0 and vtrace_lat.stop_reason == "latency_budget_exceeded"
+
+    # 6D. SigLIP anomaly gate trigger: zero console errors & clean slop, but SigLIP anomaly 0.72 MUST trigger repair!
+    vtrace_siglip = vloop.run(
+        initial_candidate="siglip_clipped",
+        inspect_fn=lambda c: (
+            {"siglip_anomaly_score": 0.72, "console_errors": 0, "uncaught_exceptions": 0, "motion_delta": 0.12, "layout_overflow_px": 0.0, "aesthetic_slop_score": 0.05}
+            if c == "siglip_clipped"
+            else {"siglip_anomaly_score": 0.14, "console_errors": 0, "uncaught_exceptions": 0, "motion_delta": 0.12, "layout_overflow_px": 0.0, "aesthetic_slop_score": 0.05}
+        ),
+        repair_fn=lambda _c, directive, _r, _idx: (
+            "siglip_fixed" if "SIGLIP VISUAL ANOMALY" in directive else "siglip_clipped",
+            96,
+        ),
+    )
+    assert vtrace_siglip.passed is True and vtrace_siglip.repairs_used == 1
+    assert vtrace_siglip.rounds[0].siglip_gate_passed is False and vtrace_siglip.rounds[1].siglip_gate_passed is True
+
     return {
         "status": "PASS",
         "mean_adaptive_k": round(mean_k, 4),
@@ -1433,6 +1982,19 @@ def run_self_test() -> Dict[str, Any]:
         "sandbox_security_all_blocked": True,
         "sandbox_hybrid_repair_passed": repair_res["passed"],
         "budget_pacer_verified": True,
+        "visual_repair_loop_passed": vtrace_a.passed,
+        "visual_repair_rounds_used": vtrace_a.repairs_used,
+        "visual_non_regression_rollback_verified": vtrace_b.rolled_back and vtrace_b.best_round == 1,
+        "visual_budget_cap_verified": (
+            vtrace_budget.stop_reason == "budget_pacer_force_commit"
+            and vtrace_lat.stop_reason == "latency_budget_exceeded"
+        ),
+        "visual_siglip_anomaly_gate_verified": (
+            vtrace_siglip.passed
+            and (not vtrace_siglip.rounds[0].siglip_gate_passed)
+            and vtrace_siglip.rounds[1].siglip_gate_passed
+        ),
+        "visual_siglip_vision_budget_mb": SIGLIP_VISION_SIDE_MB,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 
@@ -1461,7 +2023,13 @@ __all__ = [
     "SandboxDiagnostic",
     "SandboxedExecutionRepairLoop",
     "SccbbPhaseSchedule",
+    "SIGLIP_VISION_SIDE_MB",
     "VerifierGuidedBranchController",
+    "VisualRenderRepairLoop",
+    "VisualRenderSignals",
+    "VisualRepairConfig",
+    "VisualRepairRound",
+    "VisualRepairTrace",
     "allocate_dynamic_caps",
     "evaluate_reasoning_budget_pace",
     "run_self_test",

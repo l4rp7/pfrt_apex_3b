@@ -63,12 +63,11 @@ Last Updated: 2026-12-13 16:10 IST
 - Acc2 Private Datasets (READY):
   shlok71/pfrt-apex-3b-v25-ckpt-a-s2, shlok71/pfrt-apex-3b-enwiki-5m-atlas,
   shared shlok071/pfrt-apex-3b-stage2-atlas-pack.
-- Acc2 TPU v5e-8 Checkpoint B (HARDENED v2 READY — ACTION NEEDED FOR v1 LOCK):
-  shlok71/pfr-t-apex-3b-acc2-tpu-v5e-8-ckpt-b — hardened v2 fixes all 5 P0
-  chaos bugs (FP32 master + XLA BF16+SR, per-layer sharded load, Q-tiled attn,
-  chunked vocab CE -> 8.331 GiB/chip peak, 6.159 GiB headroom). Queued v1 TPU
-  currently holds Kaggle's 1-session batch TPU lock; cancel v1 in Account 2
-  Active Events UI and run hardened v2 from GitHub main.
+- Acc2 TPU v5e-8 Checkpoint B (LIVE v3 RUNNING HARDENED v2 SCRIPT):
+  shlok71/pfr-t-apex-3b-acc2-tpu-v5e-8-ckpt-b — Version 3 (kernelId 151795929,
+  status: queued, hasFailureMessage: false) pushed after v1 cancellation.
+  Fixes all 5 P0 chaos bugs (FP32 master + XLA BF16+SR, per-layer sharded load,
+  Q-tiled attn, chunked vocab CE -> 8.331 GiB/chip peak, 6.159 GiB headroom).
 
 --------------------------------------------------------------------------------
 3. WAVE 1-3 FRONTIER SPRINT VERIFIED RECEIPTS (58/58 E2E + 43/43 RUST PASS)
@@ -105,4 +104,42 @@ Last Updated: 2026-12-13 16:10 IST
   VisionDocumentProjectorV2 (76.46 MB, pre-shuffle DWConv3x3 + Axial 2D-RoPE, 0.0 text diff),
   K=1..8 TaH2+SFPRM+LED+RLT (-40.3% FLOPs, 0% oscillatory false-halts), Duet-PRM+CGES+E-process (+31.50 pts),
   Schema v3 BlindPairwiseJudgeHarness + KaggleQuotaLedger + 13-gram/8-gram audit.
+================================================================================
+
+--------------------------------------------------------------------------------
+4. Q-006 & Q-007 SPRINT VERIFIED RECEIPTS (63/63 E2E + 43/43 RUST + 8/8 CHAOS)
+--------------------------------------------------------------------------------
+- Q-006(1) Fused CUDA & Triton Kernels (`kernels/cuda_triton/`):
+  * `pfrt_cuda_kernel.cu` (5 `__global__` kernels + 5 C-API launchers; mock-CUDA
+    `g++ -std=c++17 -Wall -Wextra -fsyntax-only` 0 warnings) & `pfrt_triton_kernels.py`.
+  * Verified `0.0` bit-exact unpack diff on live `.pfrt v2.5` binary (`28` BITCOS + `56` I2_S),
+    `Kv4RlBlock` attn cos `0.999914` (`3.6506x` compression), `CoW` Best-of-16 `4.47e-8` diff,
+    `0 B` prompt dup (`15.22x` KV RAM cut). RTX 3090/4090/H100 figures explicitly labeled
+    modeled bandwidth rooflines pending physical GPU execution.
+- Q-006(2) Fused Apple Silicon Metal & MLX Kernels (`kernels/metal_mlx/`):
+  * `pfrt_metal_kernels.metal` (MSL v3.1 `pfrt_i2s_loopfold_b8_metal`, `pfrt_bitcos_gemv_metal`,
+    `pfrt_kv4_cow_attn_metal`) & `pfrt_mlx_runtime.py` (`MlxPfrtEngine`, zero-copy `mmap`).
+  * Verified `0.0` max diff on `151`-tensor `.pfrt v2.5` binary (`93` v2.5 tensors),
+    `Kv4RlBlock` attn cos `0.999939` (`3.758x` compression), `CoW` Best-of-16 `1.34e-7` diff,
+    `0 B` prompt dup (`12.83x` KV RAM cut). M1-M5 Max figures explicitly labeled modeled
+    unified-memory rooflines pending physical Mac execution.
+- Q-007(1) Vibe-Coder 5-Slice Curator (`python/apex/vibecoder_trace_curator.py` + Acc 1 P100 Phase 4):
+  * 5 slices (`threejs_webgl_3d` 20%, `canvas_physics_games` 25%, `antislop_web_design_apps` 25%,
+    `layered_svg_illustrations` 15%, `fullstack_vibecoder_apps` 15%; `target=12,500`, `10K-15K`).
+  * Verified `15/15` golden accepted (`1.0`), `9/9` adversarial slop/broken rejected (`1.0`).
+    Wired into `kaggle_acc1_p100_data_and_vision_upgrade.py` Phase 4 (`9.992 GiB` disk, `3.02h`).
+- Q-007(2) Headless-Browser Visual/Motion/Layout RLVR (`python/apex/browser_visual_rlvr.py` + Ckpt E):
+  * Live Playwright/Chromium/SwiftShader WebGL + offline deterministic raster backend, outbound
+    exfiltration firewall, multi-timestamp motion & entropy verifier, anti-slop aesthetic scorer.
+  * Verified `7/7` self-test gates (`canvas2d=0.961`, `threejs3d=0.9962`, `editorial=1.0`,
+    `js_err=0.022 <= 0.10`, `slop=0.045 < 0.35`). Wired into `modal_h100_ckpt_e_agentic_rlvr.py`
+    (45% code / 30% terminal / 25% browser-visual inside `$25` kill-switch, `browser_reward_gap=0.8901`).
+- Q-007(3) 50-Prompt Gauntlet + Stage 6 Visual TTT + Schema v3 Scorecard:
+  * `python/apex/vibecoder_gauntlet_50.py` (`50` prompts across 5 categories, `50` SHA-256 decon
+    hashes, `oracle=1.0`, all 4 adversarial bots `0.0`, Kaggle AI Quota blind pairwise aesthetic
+    judge with `OFFLINE_EVAL_ONLY_ZERO_WEIGHT_DISTILLATION = True`).
+  * `python/apex/adaptive_ttt_controller.py`: `VisualRenderRepairLoop` fusing `76.46 MB` SigLIP
+    anomaly score + browser telemetry with monotonic best-candidate rollback & budget caps.
+  * `python/apex/stage6_eval_scorecard.py`: Schema v3 (`pfrt-apex-eval-v3`) registers
+    `vibecoder_gauntlet_50` + offline-only Kaggle aesthetic judge (`PENDING_NOT_EVALUATED` default).
 ================================================================================

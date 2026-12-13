@@ -20,6 +20,10 @@ Strict Cost, Anti-Reward-Hacking & Algorithmic Controls:
        `RLIMIT_AS=512MiB`/`RLIMIT_CPU`/`RLIMIT_FSIZE=8MiB`, `os.killpg`, randomized hidden metamorphic tests).
      - Terminal repair tasks enforce `Path.is_relative_to()`, symlink/protected-file/stdlib-shadowing
        (`json.py`, `*.pth`, `sitecustomize.py`) blocking, `python -I`, scrubbed env, `RLIMIT_*`, `os.killpg`.
+     - Browser visual/motion/layout tasks delegate to `apex.browser_visual_rlvr.BrowserVisualRlvrVerifier`
+       (Playwright + Headless Chromium + ANGLE/SwiftShader WebGL on Modal; deterministic offline static +
+       multi-frame NumPy raster verifier in CPU dry-runs and pre-filter) inside the unified 45%/30%/25%
+       `code_python_rust` / `terminal_bash` / `browser_visual_3d_web` RLVR reward mixer.
   3. **Multi-Turn ReTerm + RTMC + CISPO/GSPO + BF16+SR**:
      - 3-5 turn edit-test-repair episodes spanning all 5 ReTerm (`arXiv:2610.18484`) error classes
        with environment observation tokens strictly masked (`loss_mask = 0.0`).
@@ -65,6 +69,12 @@ from apex.modal_h100_rl_harness import (
     compute_rtmc_step_advantages,
     extract_last_python_code,
     make_rtmc_state_signature,
+)
+from apex.browser_visual_rlvr import (
+    BrowserVisualRewardResult,
+    BrowserVisualRlvrVerifier,
+    build_reference_browser_fixtures,
+    playwright_runtime_available,
 )
 
 # Immutable Nanbeige/Nanbeige4.3-3B + PFR-T-Apex-3B v2.5 geometry
@@ -146,6 +156,16 @@ _STDLIB_SHADOW_FILENAMES = frozenset(
 )
 
 _CODE_VERIFIER = IsolatedSubprocessVerifier(timeout_s=3.0, mem_limit_mb=512, fsize_limit_mb=8)
+RLVR_DOMAIN_MIX_DEFAULT: Dict[str, float] = {
+    "code_python_rust": float(os.environ.get("APEX_RLVR_MIX_CODE", "0.45")),
+    "terminal_bash": float(os.environ.get("APEX_RLVR_MIX_TERMINAL", "0.30")),
+    "browser_visual_3d_web": float(os.environ.get("APEX_RLVR_MIX_BROWSER", "0.25")),
+}
+_BROWSER_VERIFIER = BrowserVisualRlvrVerifier(
+    timeout_s=5.5,
+    prefer_live_browser=True,
+    run_prefilter=True,
+)
 
 
 # ============================================================================
@@ -535,6 +555,230 @@ class ReTermEpisodeRunner:
 
 
 # ============================================================================
+# 3B. Browser Visual / 3D / Web RLVR Verifier & Unified 3-Domain Reward Mixer
+# ============================================================================
+
+
+def verify_browser_visual_task(
+    response_text: str,
+    task_kind: str = "auto",
+    timeout_s: float = 5.5,
+    force_offline: bool = False,
+    export_siglip_tensor: bool = False,
+) -> Dict[str, Any]:
+    """Verify HTML/JS/CSS/Canvas/Three.js/SVG output via BrowserVisualRlvrVerifier."""
+    verifier = (
+        _BROWSER_VERIFIER
+        if abs(float(timeout_s) - _BROWSER_VERIFIER.timeout_s) < 1e-6
+        else BrowserVisualRlvrVerifier(timeout_s=timeout_s, prefer_live_browser=not force_offline, run_prefilter=True)
+    )
+    res: BrowserVisualRewardResult = verifier.verify(
+        response_text=response_text,
+        task_kind=task_kind,
+        force_offline=force_offline,
+        export_siglip_tensor=export_siglip_tensor,
+    )
+    return res.to_dict(include_tensor=export_siglip_tensor)
+
+
+def build_code_seed_curriculum_tasks() -> List[Dict[str, Any]]:
+    """Built-in Python/Rust-style algorithmic seed tasks for the 45% code_python_rust RLVR lane."""
+    return [
+        {
+            "task_id": "code_iter_fib_metamorphic",
+            "domain": "code_python_rust",
+            "prompt": "Write an O(n) Python function fib(n) returning the n-th Fibonacci number.",
+            "test_harness": "_strict_eq(fib(0), 0)\n_strict_eq(fib(1), 1)\n_strict_eq(fib(10), 55)\n",
+            "hidden_metamorphic_code": "for _k in (12, 17, 22):\n    _strict_eq(fib(_k), fib(_k - 1) + fib(_k - 2))",
+        },
+        {
+            "task_id": "code_merge_intervals",
+            "domain": "code_python_rust",
+            "prompt": "Write merge_intervals(intervals) in Python that merges overlapping [start, end] pairs sorted ascending.",
+            "test_harness": "_strict_eq(merge_intervals([[1,3],[2,6],[8,10]]), [[1,6],[8,10]])\n_strict_eq(merge_intervals([[4,5],[1,4]]), [[1,5]])\n",
+            "hidden_metamorphic_code": "_strict_eq(merge_intervals([]), [])\n_strict_eq(merge_intervals([[5,7],[1,2],[2,5]]), [[1,7]])",
+        },
+    ]
+
+
+def build_browser_visual_3d_curriculum_tasks() -> List[Dict[str, Any]]:
+    """Built-in interactive 2D Canvas, 3D Three.js r160+, and anti-slop web tasks for the 25% visual lane."""
+    return [
+        {
+            "task_id": "browser_2d_spinning_hexagon",
+            "domain": "browser_visual_3d_web",
+            "task_kind": "canvas_2d",
+            "prompt": (
+                "Build a responsive single-file HTML5 2D Canvas simulation of a ball bouncing inside a spinning "
+                "hexagon with Pause and Impulse buttons, clean high-contrast non-slop palette, and zero JS errors."
+            ),
+        },
+        {
+            "task_id": "browser_3d_threejs_observatory",
+            "domain": "browser_visual_3d_web",
+            "task_kind": "threejs_3d",
+            "prompt": (
+                "Build a responsive Three.js r160+ WebGL 3D orbital observatory scene with rotating icosahedron, "
+                "torus ring, directional + ambient lighting, resize handler, auto-orbit toggle, and zero WebGL errors."
+            ),
+        },
+        {
+            "task_id": "browser_editorial_antislop_brief",
+            "domain": "browser_visual_3d_web",
+            "task_kind": "editorial_web",
+            "prompt": (
+                "Build a responsive editorial web app presenting low-bit inference notes with an interactive metric "
+                "unit toggle, warm paper typography, strong WCAG contrast, zero Lorem Ipsum, and zero dead links."
+            ),
+        },
+    ]
+
+
+class UnifiedCheckpointERlvrMixer:
+    """Routes Checkpoint E RLVR steps across code (45%), terminal (30%), and browser visual/3D/web (25%)."""
+
+    DOMAINS: Tuple[str, str, str] = ("code_python_rust", "terminal_bash", "browser_visual_3d_web")
+
+    def __init__(self, domain_mix: Optional[Dict[str, float]] = None) -> None:
+        raw = dict(RLVR_DOMAIN_MIX_DEFAULT if domain_mix is None else domain_mix)
+        cleaned = {d: max(0.0, float(raw.get(d, RLVR_DOMAIN_MIX_DEFAULT[d]))) for d in self.DOMAINS}
+        total = sum(cleaned.values())
+        if total <= 0.0:
+            cleaned = dict(RLVR_DOMAIN_MIX_DEFAULT)
+            total = sum(cleaned.values())
+        self.weights: Dict[str, float] = {d: round(cleaned[d] / total, 4) for d in self.DOMAINS}
+        self._counts: Dict[str, int] = {d: 0 for d in self.DOMAINS}
+
+    def select_domain(self, step_idx: int) -> str:
+        """Deterministic deficit-tracking schedule matching exact 45% / 30% / 25% target ratios."""
+        step_n = max(1, int(step_idx) + 1)
+        best_domain = self.DOMAINS[0]
+        best_deficit = -1e9
+        for dom in self.DOMAINS:
+            target = self.weights[dom] * float(step_n)
+            deficit = target - float(self._counts[dom])
+            if deficit > best_deficit + 1e-12:
+                best_deficit = deficit
+                best_domain = dom
+        self._counts[best_domain] += 1
+        return best_domain
+
+    def verify_rollout(
+        self,
+        domain: str,
+        task: Dict[str, Any],
+        response_text: str,
+        *,
+        force_offline_browser: bool = False,
+    ) -> Dict[str, Any]:
+        if domain == "code_python_rust":
+            return verify_frontier_code_task(
+                response_text=response_text,
+                test_harness=str(task.get("test_harness", "assert True")),
+                timeout_s=float(task.get("timeout_s", 3.0)),
+                hidden_metamorphic_code=str(task.get("hidden_metamorphic_code", "")),
+            )
+        if domain == "browser_visual_3d_web":
+            return verify_browser_visual_task(
+                response_text=response_text,
+                task_kind=str(task.get("task_kind", "auto")),
+                timeout_s=float(task.get("timeout_s", 5.5)),
+                force_offline=force_offline_browser,
+            )
+        if domain == "terminal_bash":
+            patches, _ = parse_agent_patch_action(response_text)
+            return verify_terminal_repair_task(
+                initial_files=dict(task.get("initial_files", {})),
+                patch_ops=patches,
+                verify_cmd=list(task.get("verify_cmd", [sys.executable, "-c", "pass"])),
+                timeout_s=float(task.get("timeout_s", 2.5)),
+                protected_paths=task.get("protected_paths", ()),
+            )
+        raise ValueError(f"Unsupported Checkpoint E RLVR domain: {domain}")
+
+    def run_episode(
+        self,
+        domain: str,
+        task: Dict[str, Any],
+        policy_step_fn: Any,
+        *,
+        max_turns: int = 2,
+        force_offline_browser: bool = False,
+    ) -> Dict[str, Any]:
+        """Run a 1-2 turn verified code or browser-visual repair episode with masked env observations."""
+        n_turns = max(1, min(3, int(max_turns)))
+        history = f"[RLVR:{domain}] Task: {task['prompt']}\n"
+        segments: List[Dict[str, Any]] = [{"role": "env", "text": history, "loss_mask": 0.0}]
+        steps_meta: List[Dict[str, Any]] = []
+        last_reward = 0.0
+        final_passed = False
+
+        for turn in range(n_turns):
+            state_sig = make_rtmc_state_signature([domain, str(task.get("task_id", ""))], "", "", 0 if final_passed else 1)
+            action_text, action_ids, action_lps = policy_step_fn(history, turn)
+            segments.append(
+                {
+                    "role": "agent",
+                    "text": action_text,
+                    "token_ids": list(action_ids),
+                    "logp_old": list(action_lps),
+                    "loss_mask": 1.0,
+                    "turn": turn,
+                }
+            )
+            res = self.verify_rollout(domain, task, action_text, force_offline_browser=force_offline_browser)
+            last_reward = float(res.get("reward", 0.0))
+            passed_now = bool(res.get("passed", False))
+            act_sig = hashlib.md5(f"{domain}|{turn}|{last_reward:.4f}|{len(action_text)}".encode("utf-8")).hexdigest()[:8]
+            steps_meta.append(
+                {
+                    "turn": turn,
+                    "state_sig": state_sig,
+                    "action_sig": act_sig,
+                    "validated_after_edit": True,
+                    "passed_this_turn": passed_now,
+                    "reward": last_reward,
+                }
+            )
+            if domain == "browser_visual_3d_web":
+                diag = res.get("frame_diagnostics", {})
+                errs = (diag.get("page_errors", []) + diag.get("console_errors", []) + diag.get("webgl_errors", []))[:2]
+                obs = (
+                    f"\n[BROWSER_OBS turn={turn} reward={last_reward:.3f} passed={passed_now} "
+                    f"motion={res.get('motion_liveness_score')} layout={res.get('layout_responsive_score')} "
+                    f"antislop={res.get('aesthetic_antislop_score')} errs={errs}]\n"
+                )
+            else:
+                obs = f"\n[CODE_OBS turn={turn} reward={last_reward:.3f} passed={passed_now} reason={res.get('reason', '')}]\n"
+            segments.append({"role": "env", "text": obs, "loss_mask": 0.0})
+            history += action_text + obs
+            if passed_now:
+                final_passed = True
+                break
+
+        return {
+            "task_id": str(task.get("task_id", domain)),
+            "domain": domain,
+            "passed": final_passed,
+            "terminal_reward": round(last_reward, 4),
+            "turns_used": len(steps_meta),
+            "steps": steps_meta,
+            "segments": segments,
+        }
+
+    def compute_mixed_reward(self, domain_rewards: Dict[str, Sequence[float]]) -> float:
+        """Compute weighted composite RLVR reward across active domains using configured weights."""
+        num = 0.0
+        den = 0.0
+        for dom, w in self.weights.items():
+            vals = list(domain_rewards.get(dom, ()))
+            if vals:
+                num += w * float(np.mean(vals))
+                den += w
+        return round(num / den, 4) if den > 0.0 else 0.0
+
+
+# ============================================================================
 # 4. Full H100 Agentic RLVR Training Engine + Modal Serverless App Definition
 # ============================================================================
 
@@ -544,6 +788,7 @@ def run_h100_agentic_rlvr_training(
     max_steps: int = 400,
     lr: float = RLVR_LR,
     max_gen_tokens: int = 384,
+    domain_mix: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """Full 1x H100 80 GB Checkpoint E multi-turn ReTerm + RTMC + CISPO/GSPO + BF16+SR trainer."""
     import torch
@@ -766,10 +1011,13 @@ def run_h100_agentic_rlvr_training(
     except Exception:
         optimizer = torch.optim.AdamW(params, lr=float(lr), betas=(0.9, 0.95), weight_decay=0.01)
 
-    # Load agentic ReTerm task bank (external JSONL on volume + 5-error-class seed curriculum)
-    tasks = list(build_reterm_5class_curriculum_tasks())
+    # Load unified 3-domain RLVR task banks (code_python_rust 45% + terminal_bash 30% + browser_visual_3d_web 25%)
+    terminal_tasks = list(build_reterm_5class_curriculum_tasks())
+    code_tasks = list(build_code_seed_curriculum_tasks())
+    browser_tasks = list(build_browser_visual_3d_curriculum_tasks())
     for p in sorted(vroot.rglob("*.jsonl*")):
-        if any(k in p.name.lower() for k in ("terminal", "reterm", "agentic", "code_repair")):
+        nm_l = p.name.lower()
+        if any(k in nm_l for k in ("terminal", "reterm", "agentic", "code_repair", "code", "browser", "threejs", "canvas", "web", "svg")):
             opener = gzip.open if p.name.endswith(".gz") else open
             with opener(p, "rt", encoding="utf-8", errors="ignore") as fh:
                 for idx, line in enumerate(fh):
@@ -778,11 +1026,21 @@ def run_h100_agentic_rlvr_training(
                         if "initial_files" in rec and "verify_cmd" in rec:
                             rec.setdefault("task_id", f"{p.stem}_{idx}")
                             rec.setdefault("error_class", RETERM_ERROR_CLASSES[idx % len(RETERM_ERROR_CLASSES)])
-                            tasks.append(rec)
+                            terminal_tasks.append(rec)
+                        elif "test_harness" in rec and "prompt" in rec:
+                            rec.setdefault("task_id", f"{p.stem}_{idx}")
+                            rec.setdefault("domain", "code_python_rust")
+                            code_tasks.append(rec)
+                        elif rec.get("domain") == "browser_visual_3d_web" or rec.get("task_kind") in ("canvas_2d", "threejs_3d", "editorial_web", "svg_static"):
+                            rec.setdefault("task_id", f"{p.stem}_{idx}")
+                            rec.setdefault("domain", "browser_visual_3d_web")
+                            browser_tasks.append(rec)
                     except Exception:
                         continue
 
     runner = ReTermEpisodeRunner(max_turns=MAX_EPISODE_TURNS, timeout_s=2.5)
+    rlvr_mixer = UnifiedCheckpointERlvrMixer(domain_mix=domain_mix)
+    domain_step_cursors: Dict[str, int] = {"code_python_rust": 0, "terminal_bash": 0, "browser_visual_3d_web": 0}
 
     @torch.no_grad()
     def _sample_action(history_text: str, turn_idx: int) -> Tuple[str, List[int], List[float]]:
@@ -846,7 +1104,16 @@ def run_h100_agentic_rlvr_training(
             "status": status_tag,
             "steps_completed": cur_step,
             "spend_status": st_now,
-            "upgrades": ["ReTerm_5Class", "RTMC_StepCredit", "CISPO_GSPO", "BF16+SR", "ChunkedFP32LMHead", "3MeterKillSwitch"],
+            "upgrades": [
+                "ReTerm_5Class",
+                "RTMC_StepCredit",
+                "CISPO_GSPO",
+                "BF16+SR",
+                "ChunkedFP32LMHead",
+                "3MeterKillSwitch",
+                "BrowserVisualRLVR_PlaywrightSwiftShader",
+            ],
+            "rlvr_domain_mix": rlvr_mixer.weights,
         }
         (out_dir / "checkpoint_e_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         return ckpt_file
@@ -862,8 +1129,21 @@ def run_h100_agentic_rlvr_training(
         if st["soft_checkpoint"] and step > 0:
             _save_checkpoint_e(step, status_tag="soft_cap_checkpoint")
 
-        task = tasks[step % len(tasks)]
-        group_eps = [runner.run_episode(task, _sample_action) for _ in range(4)]
+        active_domain = rlvr_mixer.select_domain(step)
+        cur_idx = domain_step_cursors[active_domain]
+        domain_step_cursors[active_domain] = cur_idx + 1
+        if active_domain == "terminal_bash":
+            task = terminal_tasks[cur_idx % len(terminal_tasks)]
+            group_eps = [runner.run_episode(task, _sample_action) for _ in range(4)]
+        elif active_domain == "code_python_rust":
+            task = code_tasks[cur_idx % len(code_tasks)]
+            group_eps = [rlvr_mixer.run_episode("code_python_rust", task, _sample_action, max_turns=2) for _ in range(4)]
+        else:
+            task = browser_tasks[cur_idx % len(browser_tasks)]
+            group_eps = [
+                rlvr_mixer.run_episode("browser_visual_3d_web", task, _sample_action, max_turns=2)
+                for _ in range(4)
+            ]
         rewards = [ep["terminal_reward"] for ep in group_eps]
         if float(np.std(rewards)) < 1e-4:
             step += 1
@@ -965,7 +1245,38 @@ try:
     _apex_vol = modal.Volume.from_name(MODAL_VOLUME_NAME, create_if_missing=True)
     _apex_image = (
         modal.Image.debian_slim(python_version="3.11")
-        .pip_install("torch", "transformers", "safetensors", "huggingface_hub", "numpy", "bitsandbytes")
+        .apt_install(
+            "libegl1",
+            "libgles2",
+            "libgl1",
+            "libgbm1",
+            "libnss3",
+            "libatk1.0-0",
+            "libatk-bridge2.0-0",
+            "libcups2",
+            "libdrm2",
+            "libxkbcommon0",
+            "libxcomposite1",
+            "libxdamage1",
+            "libxfixes3",
+            "libxrandr2",
+            "libasound2",
+            "libpango-1.0-0",
+            "libcairo2",
+            "fonts-dejavu-core",
+        )
+        .pip_install(
+            "torch",
+            "transformers",
+            "safetensors",
+            "huggingface_hub",
+            "numpy",
+            "bitsandbytes",
+            "pillow",
+            "playwright",
+        )
+        .run_commands("python3 -m playwright install chromium")
+        .env({"APEX_BROWSER_WEBGL_BACKEND": "angle_swiftshader"})
     )
 
     @app.function(
@@ -1151,6 +1462,52 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
     sr_shift = float(np.mean(w_1 - w_0))
     bf16_sr_ok = abs(sr_shift - 400.0 * RLVR_LR) / (400.0 * RLVR_LR) < 0.08
 
+    # 6. Verify Browser Visual / Motion / Layout RLVR Sandbox & Unified 3-Domain (45/30/25) Mixer
+    fixtures = build_reference_browser_fixtures()
+    br_2d = verify_browser_visual_task(fixtures["clean_2d_canvas"], task_kind="canvas_2d", force_offline=True)
+    br_3d = verify_browser_visual_task(fixtures["clean_3d_threejs"], task_kind="threejs_3d", force_offline=True)
+    br_ed = verify_browser_visual_task(fixtures["clean_editorial_web"], task_kind="editorial_web", force_offline=True)
+    br_err = verify_browser_visual_task(fixtures["js_webgl_error_page"], task_kind="threejs_3d", force_offline=True)
+    br_frozen = verify_browser_visual_task(fixtures["frozen_blank_canvas"], task_kind="canvas_2d", force_offline=True)
+    br_slop = verify_browser_visual_task(fixtures["slop_purple_lorem_cards"], task_kind="editorial_web", force_offline=True)
+
+    good_br_rewards = [float(br_2d["reward"]), float(br_3d["reward"]), float(br_ed["reward"])]
+    bad_br_rewards = [float(br_err["reward"]), float(br_frozen["reward"]), float(br_slop["reward"])]
+    browser_reward_gap = round(float(np.mean(good_br_rewards) - np.mean(bad_br_rewards)), 4)
+
+    mixer = UnifiedCheckpointERlvrMixer()
+    sched = [mixer.select_domain(i) for i in range(20)]
+    mix_schedule_ok = (
+        sched.count("code_python_rust") == 9
+        and sched.count("terminal_bash") == 6
+        and sched.count("browser_visual_3d_web") == 5
+    )
+    mixed_score = mixer.compute_mixed_reward(
+        {
+            "code_python_rust": [1.0],
+            "terminal_bash": [1.0],
+            "browser_visual_3d_web": good_br_rewards,
+        }
+    )
+
+    browser_sandbox_ok = bool(
+        br_2d["passed"]
+        and br_2d["reward"] >= 0.85
+        and br_3d["passed"]
+        and br_3d["reward"] >= 0.85
+        and br_ed["passed"]
+        and br_ed["reward"] >= 0.85
+        and (not br_err["passed"])
+        and br_err["reward"] <= 0.10
+        and (not br_frozen["passed"])
+        and br_frozen["motion_liveness_score"] < 0.20
+        and (not br_slop["passed"])
+        and br_slop["reward"] < 0.35
+        and browser_reward_gap >= 0.60
+        and mix_schedule_ok
+        and mixed_score >= 0.90
+    )
+
     passed = bool(
         vram["fits_h100_80gb"]
         and kill_switch_ok
@@ -1158,6 +1515,7 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
         and term_sandbox_ok
         and reterm_rtmc_ok
         and bf16_sr_ok
+        and browser_sandbox_ok
     )
     return {
         "mode": "dry_run",
@@ -1170,6 +1528,10 @@ def run_dry_run_verification(seed: int = 2026) -> Dict[str, Any]:
         "code_exploits_blocked": f"{code_exploits_blocked}/{len(code_exploits)}",
         "terminal_sandbox_ok": term_sandbox_ok,
         "terminal_exploits_blocked": "2/2",
+        "browser_sandbox_ok": browser_sandbox_ok,
+        "browser_reward_gap": browser_reward_gap,
+        "browser_playwright_available": playwright_runtime_available(),
+        "rlvr_domain_mix": mixer.weights,
         "reterm_rtmc_cispo_gspo_ok": reterm_rtmc_ok,
         "bf16_sr_ok": bf16_sr_ok,
         "elapsed_s": round(time.perf_counter() - t0, 4),
@@ -1197,7 +1559,13 @@ def build_modal_deploy_spec() -> Dict[str, Any]:
         "gspo_clip": [GSPO_EPS_LOW, GSPO_EPS_HIGH],
         "reterm_error_classes": list(RETERM_ERROR_CLASSES),
         "lr": RLVR_LR,
-        "verifiers": ["IsolatedSubprocessVerifier", "hardened_terminal_bench_repair_sandbox"],
+        "browser_image_layer": "playwright+chromium+angle_swiftshader",
+        "rlvr_domain_mix": dict(RLVR_DOMAIN_MIX_DEFAULT),
+        "verifiers": [
+            "IsolatedSubprocessVerifier",
+            "hardened_terminal_bench_repair_sandbox",
+            "BrowserVisualRlvrVerifier",
+        ],
     }
 
 

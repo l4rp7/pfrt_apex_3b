@@ -102,8 +102,47 @@ except Exception:
     except Exception:
         TfatV2AtlasCompiler = None  # type: ignore
 
+try:
+    from .vibecoder_gauntlet_50 import (  # type: ignore
+        BlindPairwiseAestheticJudge,
+        GAUNTLET_VERSION as VIBECODER_GAUNTLET_VERSION,
+        OFFLINE_EVAL_ONLY_ZERO_WEIGHT_DISTILLATION,
+        VibecoderGauntlet50,
+        build_oracle_craft_submissions as _build_vg50_smoke_oracle,
+        check_contamination as check_vibecoder_gauntlet_contamination,
+        export_decontamination_hashes as export_vibecoder_gauntlet_hashes,
+    )
+except Exception:
+    try:
+        from vibecoder_gauntlet_50 import (  # type: ignore
+            BlindPairwiseAestheticJudge,
+            GAUNTLET_VERSION as VIBECODER_GAUNTLET_VERSION,
+            OFFLINE_EVAL_ONLY_ZERO_WEIGHT_DISTILLATION,
+            VibecoderGauntlet50,
+            build_oracle_craft_submissions as _build_vg50_smoke_oracle,
+            check_contamination as check_vibecoder_gauntlet_contamination,
+            export_decontamination_hashes as export_vibecoder_gauntlet_hashes,
+        )
+    except Exception:
+        BlindPairwiseAestheticJudge = None  # type: ignore
+        VIBECODER_GAUNTLET_VERSION = "vibecoder-gauntlet-50-v1"
+        OFFLINE_EVAL_ONLY_ZERO_WEIGHT_DISTILLATION = True
+        VibecoderGauntlet50 = None  # type: ignore
+        _build_vg50_smoke_oracle = None  # type: ignore
+        check_vibecoder_gauntlet_contamination = None  # type: ignore
+        export_vibecoder_gauntlet_hashes = None  # type: ignore
+
 
 SCORE_SCHEMA_VERSION = 3
+SCHEMA_VERSION = "pfrt-apex-eval-v3"
+SCHEMA_VERSION_ALIASES: Tuple[Any, ...] = (2, 3, "pfrt-apex-eval-v2", "pfrt-apex-eval-v3")
+PRE_PUBLISH_CRAFT_GATES: Tuple[str, ...] = (
+    "aaii_v5_0_2",
+    "aa_omniscience",
+    "vibe_bench",
+    "vibecoder_gauntlet_50",
+    "anti_benchmax_audit",
+)
 SMOKE_MODE_TAG = "SMOKE_TEST_ONLY"
 PARTIAL_REAL_MODE_TAG = "PARTIAL_REAL_CHECKPOINT"
 REAL_COMPLETE_MODE_TAG = "REAL_CHECKPOINT_COMPLETE"
@@ -1887,6 +1926,11 @@ def run_contamination_ngram_audit(
     reference_corpora_names: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Deterministic 13-gram + 8-gram contamination scanner across training & atlas corpora."""
+    vg50_hash_count = (
+        int(export_vibecoder_gauntlet_hashes()["unique_sha256_count"])
+        if export_vibecoder_gauntlet_hashes is not None
+        else 50
+    )
     if not reference_texts or not any(len(v) > 0 for v in eval_suites.values()):
         return {
             "status": PENDING_STATUS_TAG,
@@ -1896,6 +1940,14 @@ def run_contamination_ngram_audit(
             "max_allowed_13gram_rate": max_allowed_13gram_rate,
             "reference_corpora_audited": list(reference_corpora_names or []),
             "per_benchmark": {},
+            "vibecoder_gauntlet_50_decontamination": {
+                "status": PENDING_STATUS_TAG,
+                "hash_count": vg50_hash_count,
+                "clean": None,
+                "exact_sha256_hits": [],
+                "ngram_13_hits": [],
+                "contaminated_prompt_ids": [],
+            },
             "audit_passed": None,
         }
 
@@ -1953,6 +2005,28 @@ def run_contamination_ngram_audit(
             "passed": bench_ok,
         }
 
+    vg50_decontam: Dict[str, Any] = {
+        "status": PENDING_STATUS_TAG,
+        "hash_count": vg50_hash_count,
+        "clean": None,
+        "exact_sha256_hits": [],
+        "ngram_13_hits": [],
+        "contaminated_prompt_ids": [],
+    }
+    if check_vibecoder_gauntlet_contamination is not None:
+        vg_chk = check_vibecoder_gauntlet_contamination(reference_texts, primary_n=primary_n)
+        vg50_decontam = {
+            "status": EVALUATED_STATUS_TAG,
+            "hash_count": vg50_hash_count,
+            "clean": bool(vg_chk["clean"]),
+            "contamination_rate": vg_chk["contamination_rate"],
+            "exact_sha256_hits": list(vg_chk["exact_sha256_hits"]),
+            "ngram_13_hits": list(vg_chk["ngram_13_hits"]),
+            "contaminated_prompt_ids": list(vg_chk["contaminated_prompt_ids"]),
+        }
+        if not vg_chk["clean"]:
+            all_ok = False
+
     return {
         "status": EVALUATED_STATUS_TAG,
         "primary_ngram_n": primary_n,
@@ -1960,6 +2034,7 @@ def run_contamination_ngram_audit(
         "max_allowed_13gram_rate": max_allowed_13gram_rate,
         "reference_corpora_audited": list(reference_corpora_names or []),
         "per_benchmark": per_bench,
+        "vibecoder_gauntlet_50_decontamination": vg50_decontam,
         "audit_passed": all_ok,
     }
 
@@ -1980,6 +2055,104 @@ def _attach_clean_slice_scores(
             clean_vals = [1.0 if ok else 0.0 for k, ok in outcomes.items() if k in clean_set]
             if clean_vals:
                 block["clean_slice_score"] = round(float(np.mean(clean_vals)), 6)
+
+
+def evaluate_vibecoder_gauntlet_50(
+    items: Sequence[Mapping[str, Any]],
+    min_pass_rate: float = 0.80,
+    min_mean_craft: float = 0.80,
+) -> Dict[str, Any]:
+    """Evaluate `vibecoder_gauntlet_50` pre-publish real-world craft gate (ZERO fabricated scores)."""
+    hash_meta = export_vibecoder_gauntlet_hashes() if export_vibecoder_gauntlet_hashes is not None else {"unique_sha256_count": 50}
+    if not items or VibecoderGauntlet50 is None:
+        return {
+            "status": PENDING_STATUS_TAG,
+            "data_tag": PENDING_STATUS_TAG,
+            "gauntlet_version": VIBECODER_GAUNTLET_VERSION,
+            "total_prompts": 50,
+            "decontamination_sha256_count": int(hash_meta.get("unique_sha256_count", 50)),
+            "n_evaluated": 0,
+            "n_passed": None,
+            "score": None,
+            "pass_rate": None,
+            "mean_craft_score": None,
+            "mean_aesthetic_slop_score": None,
+            "wilson_ci_95": None,
+            "per_category": {},
+            "passed": None,
+        }
+
+    submissions: Dict[str, str] = {}
+    rt_signals: Dict[str, Mapping[str, Any]] = {}
+    for row in items:
+        pid = str(row.get("prompt_id", row.get("id", ""))).strip()
+        if not pid:
+            continue
+        submissions[pid] = str(row.get("artifact", row.get("artifact_text", row.get("prediction", ""))))
+        if isinstance(row.get("runtime_signals"), Mapping):
+            rt_signals[pid] = row["runtime_signals"]
+
+    gauntlet = VibecoderGauntlet50()
+    res = gauntlet.evaluate_submissions(
+        submissions,
+        runtime_signals_by_id=rt_signals if rt_signals else None,
+        suite_tag=EVALUATED_STATUS_TAG,
+    )
+    res["decontamination_sha256_count"] = int(hash_meta.get("unique_sha256_count", 50))
+    if res["status"] == EVALUATED_STATUS_TAG:
+        res["passed"] = bool(
+            (res.get("n_evaluated") == 50)
+            and (float(res.get("pass_rate") or 0.0) >= float(min_pass_rate))
+            and (float(res.get("mean_craft_score") or 0.0) >= float(min_mean_craft))
+        )
+    else:
+        res["passed"] = None
+    return res
+
+
+def evaluate_kaggle_aesthetic_judge(
+    judgments: Sequence[Mapping[str, Any]],
+    model_a: str = "PFR-T-Apex-3B",
+    model_b: str = "Baseline",
+    judge_model: str = "google/gemini-3.8-flash",
+    max_tokens: int = 4096,
+) -> Dict[str, Any]:
+    """Evaluate optional Kaggle AI Quota Blind Pairwise Aesthetic Judge (strictly offline_eval_only=True)."""
+    if BlindPairwiseAestheticJudge is None:
+        return {
+            "status": PENDING_STATUS_TAG,
+            "data_tag": PENDING_STATUS_TAG,
+            "judge_model": judge_model,
+            "offline_eval_only": True,
+            "zero_weight_distillation": True,
+            "license_policy": KAGGLE_LICENSE_POLICY,
+            "n_prompts_paired": 0,
+            "win_rate": None,
+            "tie_rate": None,
+            "loss_rate": None,
+            "bradley_terry_prob_a": None,
+            "wilson_ci_95": None,
+        }
+    judge = BlindPairwiseAestheticJudge(judge_model=judge_model, max_tokens=max_tokens)
+    if not judgments:
+        blk = judge.pending_metadata_block()
+        blk["data_tag"] = PENDING_STATUS_TAG
+        return blk
+    agg = judge.aggregate(judgments, model_a=model_a, model_b=model_b)
+    agg["data_tag"] = EVALUATED_STATUS_TAG if agg.get("status") == EVALUATED_STATUS_TAG else PENDING_STATUS_TAG
+    return agg
+
+
+def load_scorecard_report(source: Union[str, Path, Mapping[str, Any]]) -> Dict[str, Any]:
+    """Load and normalize Stage 6 Schema v2/v3 scorecards with backward-compatible field defaults."""
+    data = dict(json.loads(Path(source).read_text(encoding="utf-8"))) if isinstance(source, (str, Path)) else dict(source)
+    sv = data.get("schema_version")
+    if sv not in SCHEMA_VERSION_ALIASES:
+        raise ValueError(f"Unsupported Stage 6 scorecard schema_version: {sv!r}")
+    data.setdefault("schema_id", SCHEMA_VERSION if sv in (3, "pfrt-apex-eval-v3") else "pfrt-apex-eval-v2")
+    data.setdefault("vibecoder_gauntlet_50", evaluate_vibecoder_gauntlet_50([]))
+    data.setdefault("kaggle_ai_quota_blind_aesthetic_judge", evaluate_kaggle_aesthetic_judge([]))
+    return data
 
 
 # ============================================================================
@@ -2151,6 +2324,15 @@ def _build_smoke_dry_run_suites() -> Dict[str, Any]:
         "tier3_pushback": tier3_pushback,
         "pairwise_vs_nanbeige": smoke_pairwise_nb,
         "pairwise_vs_qwen4": smoke_pairwise_q4,
+        "vibecoder_gauntlet_50": (
+            [
+                {"prompt_id": pid, "artifact": art}
+                for pid, art in _build_vg50_smoke_oracle().items()
+                if pid.endswith("-01")
+            ]
+            if _build_vg50_smoke_oracle is not None
+            else []
+        ),
         "reference_corpus": smoke_ref_corpus,
     }
 
@@ -2209,6 +2391,8 @@ def build_stage6_report(
     tier3_responses_jsonl: Optional[Union[str, Path]] = None,
     tier3_pushback_jsonl: Optional[Union[str, Path]] = None,
     train_corpus_jsonl: Optional[Union[str, Path]] = None,
+    vibecoder_gauntlet_jsonl: Optional[Union[str, Path]] = None,
+    aesthetic_judge_jsonl: Optional[Union[str, Path]] = None,
     baselines_json: Optional[Union[str, Path]] = None,
     judge_panel: Sequence[str] = ("google/gemini-3.8-flash", "anthropic/claude-sonnet-4.5"),
     judge_max_tokens: int = 4096,
@@ -2246,6 +2430,8 @@ def build_stage6_report(
             pairwise_nanbeige_jsonl,
             pairwise_qwen4_jsonl,
             tier3_responses_jsonl,
+            vibecoder_gauntlet_jsonl,
+            aesthetic_judge_jsonl,
         )
     )
     is_smoke = bool(smoke_numpy or (not ckpt_exists) or (not any_real_input))
@@ -2372,6 +2558,20 @@ def build_stage6_report(
         max_pfrt_disk_gb=MAX_PFRT_DISK_GB,
     )
 
+    # Pre-Publish Real-World Craft Gate: 50-Prompt Streamer & Vibe-Coder Gauntlet
+    vg50_items = _pick(vibecoder_gauntlet_jsonl, "vibecoder_gauntlet_50")
+    vg50_res = evaluate_vibecoder_gauntlet_50(vg50_items)
+
+    # Optional Kaggle AI Quota Blind Pairwise Aesthetic Judge (STRICTLY offline_eval_only=True, default PENDING)
+    aesthetic_judge_rows = _load_jsonl(aesthetic_judge_jsonl) if (aesthetic_judge_jsonl and Path(aesthetic_judge_jsonl).is_file()) else []
+    aesthetic_judge_block = evaluate_kaggle_aesthetic_judge(
+        aesthetic_judge_rows,
+        model_a=model_label,
+        model_b="Nanbeige 4.3-3B",
+        judge_model=judge_panel[0] if judge_panel else "google/gemini-3.8-flash",
+        max_tokens=judge_max_tokens,
+    )
+
     # Contamination N-Gram Audit
     ref_texts: List[str] = []
     ref_names: List[str] = []
@@ -2424,6 +2624,7 @@ def build_stage6_report(
         and all_t1_done
         and t2_evaluated
         and (tier3.get("passed") is True)
+        and (vg50_res.get("passed") is True)
         and (contam.get("audit_passed") is True)
     )
 
@@ -2448,6 +2649,11 @@ def build_stage6_report(
     tier2["data_tag"] = SMOKE_MODE_TAG if is_smoke else (eval_mode if t2_evaluated else PENDING_STATUS_TAG)
     tier3["data_tag"] = SMOKE_MODE_TAG if is_smoke else (eval_mode if tier3["status"] == EVALUATED_STATUS_TAG else PENDING_STATUS_TAG)
     contam["data_tag"] = SMOKE_MODE_TAG if is_smoke else (eval_mode if contam["status"] == EVALUATED_STATUS_TAG else PENDING_STATUS_TAG)
+    if is_smoke and vg50_res["status"] == EVALUATED_STATUS_TAG:
+        vg50_res["status"] = SMOKE_MODE_TAG
+        vg50_res["data_tag"] = SMOKE_MODE_TAG
+    else:
+        vg50_res["data_tag"] = SMOKE_MODE_TAG if is_smoke else (eval_mode if vg50_res["status"] == EVALUATED_STATUS_TAG else PENDING_STATUS_TAG)
 
     # Backwards-compatible v2 alias map (`benchmarks`)
     legacy_benchmarks = {
@@ -2462,8 +2668,47 @@ def build_stage6_report(
     dstr_sha = sha256_file(dstr_p) if dstr_exists and dstr_p is not None else None
     dstr_sz = int(dstr_p.stat().st_size) if dstr_exists and dstr_p is not None else None
 
+    pre_publish_craft_gates: Dict[str, Any] = {
+        "aaii_v5_0_2": {
+            "status": PENDING_STATUS_TAG,
+            "data_tag": PENDING_STATUS_TAG,
+            "score": None,
+            "notes": "External Artificial Analysis Intelligence Index v5.0.2 official run pending Checkpoint F.",
+        },
+        "aa_omniscience": {
+            "status": tier1["aa_omniscience"]["status"],
+            "data_tag": tier1["aa_omniscience"]["data_tag"],
+            "net_score": tier1["aa_omniscience"]["net_score"],
+            "aa_omniscience_index": tier1["aa_omniscience"]["aa_omniscience_index"],
+        },
+        "vibe_bench": {
+            "status": PENDING_STATUS_TAG,
+            "data_tag": PENDING_STATUS_TAG,
+            "score": None,
+            "notes": "External Vibe-Bench leaderboard evaluation pending Checkpoint F.",
+        },
+        "vibecoder_gauntlet_50": {
+            "status": vg50_res["status"],
+            "data_tag": vg50_res["data_tag"],
+            "total_prompts": vg50_res["total_prompts"],
+            "n_evaluated": vg50_res["n_evaluated"],
+            "pass_rate": vg50_res["pass_rate"],
+            "mean_craft_score": vg50_res["mean_craft_score"],
+            "decontamination_sha256_count": vg50_res["decontamination_sha256_count"],
+            "passed": vg50_res["passed"],
+        },
+        "anti_benchmax_audit": {
+            "status": tier3["status"],
+            "data_tag": tier3["data_tag"],
+            "tier3_antislop_passed": tier3["passed"],
+            "contamination_audit_passed": contam["audit_passed"],
+            "vibecoder_gauntlet_50_decontamination_clean": contam.get("vibecoder_gauntlet_50_decontamination", {}).get("clean"),
+        },
+    }
+
     report: Dict[str, Any] = {
         "schema_version": SCORE_SCHEMA_VERSION,
+        "schema_id": SCHEMA_VERSION,
         "generated_at_utc": utc_now_iso(),
         "maintainer_handle": "l4rp7",
         "model_label": model_label,
@@ -2498,6 +2743,9 @@ def build_stage6_report(
         "tier1_verifiable_benchmarks": tier1,
         "tier2_blind_pairwise_judge": tier2,
         "tier3_antislop_and_footprint": tier3,
+        "vibecoder_gauntlet_50": vg50_res,
+        "kaggle_ai_quota_blind_aesthetic_judge": aesthetic_judge_block,
+        "pre_publish_craft_gates": pre_publish_craft_gates,
         "contamination_audit": contam,
         "tah2_scaling": tah2_res,
         "reference_baselines": baselines,
@@ -2535,7 +2783,7 @@ def render_scorecard_markdown(report: Mapping[str, Any]) -> str:
         lines.append("")
 
     lines.append(
-        f"- **Schema Version:** `v{report['schema_version']}` | "
+        f"- **Schema Version:** `v{report['schema_version']}` (`{report.get('schema_id', SCHEMA_VERSION)}`) | "
         f"**Evaluation Mode:** `{report['eval_mode']}` | **Publishable:** `{report['publishable']}`"
     )
     lines.append(f"- **Generated (UTC):** `{report['generated_at_utc']}`")
@@ -2618,9 +2866,23 @@ def render_scorecard_markdown(report: Mapping[str, Any]) -> str:
         f"`pushback_stability={t3['pushback_stability']}`, `pfrt_disk_gb={t3['pfrt_disk_gb']}` (cap `{t3['max_pfrt_disk_gb']} GB`), "
         f"`passed={t3['passed']}`"
     )
+    vg50 = report.get("vibecoder_gauntlet_50", {})
+    aj = report.get("kaggle_ai_quota_blind_aesthetic_judge", {})
+    vg_dec = contam.get("vibecoder_gauntlet_50_decontamination", {})
+    lines.append(
+        f"- **Vibe-Coder Gauntlet 50 (`{vg50.get('status', PENDING_STATUS_TAG)}`):** "
+        f"`n={vg50.get('n_evaluated', 0)}/50`, `pass_rate={_fmt_pct(vg50.get('pass_rate'), tag_prefix)}`, "
+        f"`mean_craft={vg50.get('mean_craft_score')}`, `decontam_hashes={vg50.get('decontamination_sha256_count', 50)}`"
+    )
+    lines.append(
+        f"- **Kaggle AI Quota Blind Aesthetic Judge (`{aj.get('status', PENDING_STATUS_TAG)}`):** "
+        f"`offline_eval_only={aj.get('offline_eval_only', True)}`, "
+        f"`zero_weight_distillation={aj.get('zero_weight_distillation', True)}`, "
+        f"`win_rate={_fmt_pct(aj.get('win_rate'), tag_prefix)}`"
+    )
     lines.append(
         f"- **Contamination Audit (`{contam['status']}`):** `13-gram <= {contam['max_allowed_13gram_rate'] * 100:.1f}%`, "
-        f"`8-gram` sensitivity enabled, `audit_passed={contam['audit_passed']}`"
+        f"`8-gram` sensitivity enabled, `vg50_50hash_clean={vg_dec.get('clean')}`, `audit_passed={contam['audit_passed']}`"
     )
     lines.append("")
 
@@ -2805,9 +3067,14 @@ def render_scorecard_html(report: Mapping[str, Any]) -> str:
       <div class="muted">Slop: {t3.get('slop_rate')} | Distinct-3: {t3.get('distinct_3')} | Cap: {t3.get('max_pfrt_disk_gb')} GB</div>
     </div>
     <div class="card">
-      <div class="muted">Contamination 13-Gram Audit</div>
+      <div class="muted">Contamination &amp; VG-50 Hash Audit</div>
       <div class="kpi">{html_lib.escape(str(contam.get('audit_passed')))}</div>
-      <div class="muted">Status: {html_lib.escape(str(contam.get('status')))}</div>
+      <div class="muted">Status: {html_lib.escape(str(contam.get('status')))} | VG-50 50-hash clean: {html_lib.escape(str(contam.get('vibecoder_gauntlet_50_decontamination', {}).get('clean')))}</div>
+    </div>
+    <div class="card">
+      <div class="muted">Vibe-Coder Gauntlet 50 Gate</div>
+      <div class="kpi">{html_lib.escape(_fmt_pct(report.get('vibecoder_gauntlet_50', {}).get('pass_rate'), tag_prefix))}</div>
+      <div class="muted">Status: {html_lib.escape(str(report.get('vibecoder_gauntlet_50', {}).get('status', PENDING_STATUS_TAG)))} | Aesthetic Judge: {html_lib.escape(str(report.get('kaggle_ai_quota_blind_aesthetic_judge', {}).get('status', PENDING_STATUS_TAG)))} (offline_eval_only=True)</div>
     </div>
     <div class="card">
       <div class="muted">Local Engine Telemetry</div>
@@ -3000,11 +3267,46 @@ def run_self_test() -> Dict[str, Any]:
         assert partial["publishable"] is False
         assert partial["tier1_verifiable_benchmarks"]["gpqa_d"]["status"] == PENDING_STATUS_TAG
         assert partial["tier1_verifiable_benchmarks"]["gpqa_d"]["score"] is None
+        assert partial["schema_id"] == SCHEMA_VERSION
+        assert partial["vibecoder_gauntlet_50"]["status"] == PENDING_STATUS_TAG
+        assert partial["vibecoder_gauntlet_50"]["pass_rate"] is None
+        assert partial["kaggle_ai_quota_blind_aesthetic_judge"]["status"] == PENDING_STATUS_TAG
+        assert partial["kaggle_ai_quota_blind_aesthetic_judge"]["offline_eval_only"] is True
+        assert partial["kaggle_ai_quota_blind_aesthetic_judge"]["win_rate"] is None
+
+    # 11. Verify Schema v3 (`pfrt-apex-eval-v3`), vibecoder_gauntlet_50 gate, blind aesthetic judge & 50-hash decontamination cross-check
+    assert SCHEMA_VERSION == "pfrt-apex-eval-v3"
+    assert report["schema_id"] == SCHEMA_VERSION
+    for gate_key in PRE_PUBLISH_CRAFT_GATES:
+        assert gate_key in report["pre_publish_craft_gates"], f"Missing pre-publish gate: {gate_key}"
+    assert report["vibecoder_gauntlet_50"]["decontamination_sha256_count"] == 50
+    assert report["vibecoder_gauntlet_50"]["data_tag"] == SMOKE_MODE_TAG
+    assert report["kaggle_ai_quota_blind_aesthetic_judge"]["status"] == PENDING_STATUS_TAG
+    assert report["kaggle_ai_quota_blind_aesthetic_judge"]["offline_eval_only"] is True
+    assert report["kaggle_ai_quota_blind_aesthetic_judge"]["zero_weight_distillation"] is True
+    assert report["contamination_audit"]["vibecoder_gauntlet_50_decontamination"]["hash_count"] == 50
+    assert report["contamination_audit"]["vibecoder_gauntlet_50_decontamination"]["clean"] is True
+
+    # Verify gauntlet prompt leak in training corpus triggers contamination_audit failure
+    vg_leak_prompt = VibecoderGauntlet50().prompts[0].prompt if VibecoderGauntlet50 is not None else ""
+    vg_contam_hit = run_contamination_ngram_audit(
+        {"math_500": [{"id": "m_clean", "prompt": "Compute gcd of 14 and 21."}]},
+        [vg_leak_prompt],
+    )
+    assert vg_contam_hit["vibecoder_gauntlet_50_decontamination"]["clean"] is False
+    assert vg_contam_hit["audit_passed"] is False
+
+    # Verify backward-compatible Schema v2/v3 loader
+    v2_compat = load_scorecard_report({"schema_version": 2, "model_label": "legacy"})
+    assert v2_compat["schema_id"] == "pfrt-apex-eval-v2"
+    assert v2_compat["vibecoder_gauntlet_50"]["status"] == PENDING_STATUS_TAG
+    assert v2_compat["kaggle_ai_quota_blind_aesthetic_judge"]["offline_eval_only"] is True
 
     tel = report["systems_telemetry"]
     return {
         "status": "PASS",
         "schema_version": SCORE_SCHEMA_VERSION,
+        "schema_id": SCHEMA_VERSION,
         "eval_mode_guard_verified": report["eval_mode"],
         "publishable_in_smoke": report["publishable"],
         "sympy_available": SYMPY_AVAILABLE,
@@ -3023,6 +3325,11 @@ def run_self_test() -> Dict[str, Any]:
         "rust_bitcos_bpw_measured": (tel["bitcos_bench"] or {}).get("bitcos_bpw"),
         "rust_loopmax_greedy_parity": (tel["loopmax_bench"] or {}).get("exact_greedy_parity"),
         "rust_atlas_bench_ran": tel["atlas_bench"] is not None,
+        "vibecoder_gauntlet_50_registered": "vibecoder_gauntlet_50" in report["pre_publish_craft_gates"],
+        "vibecoder_gauntlet_50_decontam_hashes": report["contamination_audit"]["vibecoder_gauntlet_50_decontamination"]["hash_count"],
+        "vibecoder_gauntlet_50_leak_blocked": (not vg_contam_hit["audit_passed"]),
+        "kaggle_aesthetic_judge_offline_only": report["kaggle_ai_quota_blind_aesthetic_judge"]["offline_eval_only"],
+        "kaggle_aesthetic_judge_default_status": report["kaggle_ai_quota_blind_aesthetic_judge"]["status"],
         "reference_baselines": list(report["reference_baselines"].keys()),
         "elapsed_sec": round(time.perf_counter() - t0, 4),
     }
@@ -3063,6 +3370,8 @@ def _build_cli() -> argparse.ArgumentParser:
     p.add_argument("--tier3-responses-jsonl", type=str, default=None)
     p.add_argument("--tier3-pushback-jsonl", type=str, default=None)
     p.add_argument("--train-corpus-jsonl", type=str, default=None)
+    p.add_argument("--vibecoder-gauntlet-jsonl", type=str, default=None)
+    p.add_argument("--aesthetic-judge-jsonl", type=str, default=None)
     p.add_argument("--baselines-json", type=str, default=None)
     p.add_argument("--output-dir", type=str, default=None, help="Directory to write JSON/MD/HTML scorecards.")
     p.add_argument("--self-test", action="store_true", help="Run full Stage 6 3-Tier scorecard self-test.")
@@ -3102,6 +3411,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         tier3_responses_jsonl=args.tier3_responses_jsonl,
         tier3_pushback_jsonl=args.tier3_pushback_jsonl,
         train_corpus_jsonl=args.train_corpus_jsonl,
+        vibecoder_gauntlet_jsonl=args.vibecoder_gauntlet_jsonl,
+        aesthetic_judge_jsonl=args.aesthetic_judge_jsonl,
         baselines_json=args.baselines_json,
     )
     if args.output_dir:

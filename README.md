@@ -15,7 +15,7 @@ Zero downstream LLM accuracy scores are fabricated or extrapolated here. Every m
 | **Stage 1 Account 1 (S3 Cooldown)** | Kaggle `2x T4` | **CANCELLED** | **`0s` GPU burned** — **`~7.56h`** preserved for P100 |
 | **Account 2 Prep P100 v3** | Kaggle `P100` (`1.083h`) | **COMPLETE** | **`16,006`** frozen SigLIP-Base pages (`6.611 GiB`) + **`24,464`** verified anti-slop traces (`12.84 MB`) |
 | **Account 1 CPU 5.5M Fact Atlas** | Kaggle CPU (`0s` GPU/TPU) | **COMPILED & PACKAGED** | `shlok71/pfrt-apex-3b-enwiki-5m-atlas` — **`5,500,000`** unique facts, **`23`** shards, **`365.41 MB`** raw `.tfat-v2`, Hamming exact=`0`, STEM=`33`, OOD=`59`, calibrated gate=`48` |
-| **Account 2 Checkpoint B (Stage 2)** | Kaggle `TPU v5e-8` (`v2` hardened) | **HARDENED / READY** | `shlok71/pfr-t-apex-3b-acc2-tpu-v5e-8-ckpt-b` (`8.331 GiB/chip` peak, `6.159 GiB` headroom, FP32 master + XLA BF16+SR, Q-tiled attn, chunked CE; cancel queued `v1` in Acc 2 UI to launch `v2`) — **NOT YET EVALUATED** |
+| **Account 2 Checkpoint B (Stage 2)** | Kaggle `TPU v5e-8` (`v3` running hardened `v2` script) | **QUEUED (LIVE)** | `shlok71/pfr-t-apex-3b-acc2-tpu-v5e-8-ckpt-b` (`kernelId: 151795929`, Version `3`, `status: queued`, `hasFailureMessage: false`, `8.331 GiB/chip` peak, `6.159 GiB` headroom, FP32 master + XLA BF16+SR, Q-tiled attn, chunked CE) — **NOT YET EVALUATED** |
 | **Checkpoints C, D, E, F & Stage 7** | Acc2 T4x2 / TPU v5e-8 / Modal H100 / Local Rust CPU | **PENDING** | **NOT YET EVALUATED** — downstream `MATH-500`, `AIME 24/25`, `GPQA-D`, `HumanEval+`, `MBPP+`, `LiveCodeBench`, `Terminal-Bench`, `DocVQA`/`ChartQA`/`MathVista`, `AA-Omniscience`, and blind pairwise win rates remain strictly `PENDING` |
 
 ## Architecture Overview
@@ -92,7 +92,7 @@ flowchart TB
 | **Checkpoint B (QUEUED)** | Acc 2 `TPU v5e-8` Full-22L XLA SPMD FSDP, Equilibrium Attractor `K=4`, Joint `TaH2`, `BF16+SR` | `notebooks/kaggle_acc2_tpu_v5e8_stage2_ckpt_b.py`, `stage2_tpu_v5e8_trainer.py`, `attractor_vision_core.py`, `frontier_2026_upgrades.py` | `model_apex.rs` (`forward_token_detailed`) |
 | **Checkpoint C (PENDING)** | Acc 2 `2x T4` Strictly Frozen-Backbone Vision-Doc Projector (`76.69 MB`) + `L-PRM` + Omniscience | `notebooks/kaggle_acc2_t4x2_ckpt_c_vision_lprm.py`, `fact_atlas_omniscience.py` | `loopmax.rs` (`LatentProcessRewardHead`, `verify_best_of_n_prm`) |
 | **Checkpoint D (PENDING)** | Acc 2 `TPU v5e-8` 8-Chip DAPO Clip-Higher + Goldilocks RLVR + `ALP` + `KV4-RL` + `BF16+SR` | `notebooks/kaggle_acc2_tpu_v5e8_stage3_ckpt_d.py`, `stage2_3_post_train.py` | `frontier_2026.rs` (`Kv4RlBlock`), `simd_v2.rs` (`ResidualQuantKv`) |
-| **Checkpoint E (PENDING)** | Modal `1x H100` (`3.75h` cap inside `$30/mo` Starter credit, `$25` kill-switch) Execution-Verified Coding & Terminal-Bench RLVR | `notebooks/modal_h100_ckpt_e_agentic_rlvr.py`, `modal_h100_rl_harness.py`, `modal/modal_h100_posttrain.py` | *(trained weights -> Checkpoint F polish & `.pfrt` v2.5 export)* |
+| **Checkpoint E (PENDING)** | Modal `1x H100` (`3.40h` cap inside `$30/mo` Starter credit, `$25` kill-switch) Unified 45% Coding / 30% Terminal-Bench / 25% Headless-Browser Visual/3D RLVR | `notebooks/modal_h100_ckpt_e_agentic_rlvr.py`, `browser_visual_rlvr.py`, `modal_h100_rl_harness.py`, `modal/modal_h100_posttrain.py` | *(trained weights -> Checkpoint F polish & `.pfrt` v2.5 export)* |
 | **Checkpoint F (PENDING)** | `FTPO` Anti-Slop Polish + `WSP` 2-Sigma Gate + `DenseSteer` `12,296 B` `DSTR` + 3-Tier Eval | `notebooks/kaggle_acc2_ckpt_f_polish_and_3tier_eval.py`, `stage6_eval_scorecard.py`, `export_pfrt_v2.py` | `frontier_2026.rs` (`DenseSteerVec`, `AntislopBacktracker`), `pfrt_v2_io.rs` |
 | **Stage 7 (PENDING)** | Pre-Publish Non-Stop Quadruple-Gate WSP Surgical Marathon (`PCR >= 0.98`, `distinct_3 >= 0.72`, `pushback >= 0.90`) | `stage7_wsp_marathon.py`, `stage4_surgical.py`, `stage5_beyond_posttrain.py` | `tfat_atlas.rs` (`CrlemAuthorityBus`, `ShardMicrofit`, `AntipodalRetract`) |
 
@@ -161,7 +161,9 @@ All hardware telemetry below was measured directly on Linux `x86_64` AVX2 (`rust
 | `Kv4RlBlock` AVX2 + `f16` & `CoW` KV Prefix Forking | `cargo test --release` (`frontier_2026.rs` + `loopmax.rs`) | `L=4096`: quant **`6.20x`**, attn dot **`34.49x`** (`18.30 us`), **`3.846x` RAM cut**, score cos **`0.99755`**; `CoW` 8× fork (`L=2048`): **`2.91 ms`** vs `15.05 s` (**`~5,170x`**, `0 B` prompt dup) |
 | `.tfat-v2` Hybrid v2.6 + `FLX2` Lexical Sidecar & AVX2 Hamming | `pfrt_apex_engine atlas-bench` & `fact_atlas_omniscience.py` | **`4.83 us/q`** (`848.25 Mkeys/s`) Hamming; **`28.64 us/q`** (**`34,910.5 QPS`**) full search; Hybrid v2.6 **`+13.75 pts`** net lift, **`0.00%`** hallucination (`0.760 ms` p50 @ 5.75M, `1.242 ms` @ 10M) |
 | `Batch8 LoopFold`, `LoopMax`, & `.pfrt v2.5` `I2_S` Wire Parity | `pfrt_apex_engine verify-smoke` + Python `audit_pfrt_v2` | **`max_diff = 0.00e0`** (8 lanes); **`exact_greedy_parity = true`**; **`82.0%`** KV saved; `dtr_q2` `I2_S` **`16x`** smaller than `F32` (`max_exact_ref_err = 0.0`) |
-| Anti-Slop 200 Suite, `FTPO`, `12 KB` Steer & 8-Gate Chaos Red-Team | `antislop_suite_200.py`, `chaos_redteam_suite.py`, `e2e_verify_apex.py` | `oracle_gold = 1.0`, all 5 gaming bots **`0.0`**, `FTPO` **`97.33%`** slop cut (`0.0` bg drift), `DSTR` **`12,296 B`** (rejects `dim=0`/`NaN`/`Inf`), **`8/8`** Chaos Gates (`0` advisories), **`58/58`** E2E + **`43/43`** Rust tests (`0` warnings) |
+| Anti-Slop 200 Suite, `FTPO`, `12 KB` Steer & 8-Gate Chaos Red-Team | `antislop_suite_200.py`, `chaos_redteam_suite.py`, `e2e_verify_apex.py` | `oracle_gold = 1.0`, all 5 gaming bots **`0.0`**, `FTPO` **`97.33%`** slop cut (`0.0` bg drift), `DSTR` **`12,296 B`** (rejects `dim=0`/`NaN`/`Inf`), **`8/8`** Chaos Gates (`0` advisories), **`63/63`** E2E + **`43/43`** Rust tests (`0` warnings) |
+| `Q-006` Fused CUDA/Triton & Apple Silicon Metal/MLX Kernels (`.pfrt v2.5`) | `kernels/cuda_triton/pfrt_triton_kernels.py`, `kernels/metal_mlx/pfrt_mlx_runtime.py` | Bit-exact **`0.0`** unpack parity (`I2_S`/`BITCOS` on live `.pfrt v2.5` fixtures), `Kv4RlBlock` attn cos **`0.999914`** (CUDA) / **`0.999939`** (Metal) at `3.65x–3.76x` cut, `CoW` Best-of-16 **`0 B`** dup (`4.47e-8` / `1.34e-7` diff); GPU/Mac hardware timings remain modeled rooflines pending physical hardware |
+| `Q-007` Vibe-Coder 5-Slice Curator, Browser Visual RLVR, Visual TTT & 50-Prompt Gauntlet | `vibecoder_trace_curator.py`, `browser_visual_rlvr.py`, `vibecoder_gauntlet_50.py`, `adaptive_ttt_controller.py`, `stage6_eval_scorecard.py` | 5-slice curator **`15/15`** golden (`1.0`) & **`9/9`** slop/broken rejected (`1.0`, Phase 4 of Acc 1 P100 `9.992 GiB`, `3.02h`); Browser RLVR **`7/7`** gates (`browser_reward_gap=0.8901` in Ckpt E); 50-Prompt Gauntlet (`50` decon hashes, `oracle=1.0`, 4 bots `0.0`, offline-only Kaggle aesthetic judge); `VisualRenderRepairLoop` non-regression rollback + `76.46 MB` SigLIP anomaly gate |
 | Stage 4 Surgical, Stage 5 Dynamics & Stage 7 Quad-Gate WSP | `stage4_surgical.py`, `stage5_beyond_posttrain.py`, `stage7_wsp_marathon.py` | `WSP` `PCR = 1.0`, `SkillVec` `max_cos = 0.0`, `Phase-Mask SEAL` forgetting **`0.0`**, `ΣΔ-Sampler` `67.19%` RAM cut, Quad-Gate blocks **`8/8`** attacks (`0` FPs on 200-trial null) |
 
 ## Repository Layout
@@ -176,6 +178,9 @@ pfrt_apex_3b/
 │   └── TRC_APPLICATION_AND_ROADMAP.md               # Archived optional scale-out blueprint (non-dependency)
 ├── demo/
 │   └── app.py                                       # HF ZeroGPU Gradio demo + Rust AVX2 CPU fallback
+├── kernels/
+│   ├── cuda_triton/                                 # Q-006: Fused CUDA C++17 & Triton .pfrt v2.5 + Kv4 + CoW kernels (RTX 3090/4090/H100)
+│   └── metal_mlx/                                   # Q-006: Fused Metal MSL v3.1 & MLX zero-copy mmap .pfrt v2.5 kernels (M1-M5 Max)
 ├── modal/
 │   └── modal_h100_posttrain.py                      # Modal H100 budget-guarded post-training ($25 hard kill-switch)
 ├── notebooks/
@@ -185,11 +190,11 @@ pfrt_apex_3b/
 │   ├── kaggle_acc2_prep_vision_antislop.py          # Acc 2 Prep P100 v3 (16,006 SigLIP pages + 24,464 traces)
 │   ├── kaggle_cpu_atlas_5m_builder.py               # Acc 1 CPU 5.5M English Wikipedia .tfat-v2 Atlas builder
 │   ├── kaggle_cpu_atlas_10m_expander.py             # Zero-GPU CPU 10M+ Hybrid v2.6 + FLX2 Atlas expander
-│   ├── kaggle_acc1_p100_data_and_vision_upgrade.py  # Acc 1 P100 (~2.57h) Vision AnyRes + High-Signal Data upgrade
+│   ├── kaggle_acc1_p100_data_and_vision_upgrade.py  # Acc 1 P100 (~3.02h) Vision AnyRes + High-Signal Data + Phase 4 5-Slice Vibe-Coder upgrade
 │   ├── kaggle_acc2_tpu_v5e8_stage2_ckpt_b.py        # Checkpoint B: Acc 2 TPU v5e-8 full-22L K=4 + Joint TaH2
 │   ├── kaggle_acc2_t4x2_ckpt_c_vision_lprm.py       # Checkpoint C: Acc 2 T4x2 frozen-backbone Vision + L-PRM
 │   ├── kaggle_acc2_tpu_v5e8_stage3_ckpt_d.py        # Checkpoint D: Acc 2 TPU v5e-8 8-chip DAPO/ALP/KV4-RL RLVR
-│   ├── modal_h100_ckpt_e_agentic_rlvr.py            # Checkpoint E: Modal H100 execution-verified agentic RLVR
+│   ├── modal_h100_ckpt_e_agentic_rlvr.py            # Checkpoint E: Modal H100 unified Coding (45%) + Terminal (30%) + Headless-Browser Visual/3D (25%) RLVR
 │   └── kaggle_acc2_ckpt_f_polish_and_3tier_eval.py  # Checkpoint F: FTPO/WSP/DenseSteer + 3-Tier Evaluator (v3)
 ├── python/apex/
 │   ├── config.py                                    # Apex3BConfig v2.5, param/disk/HBM audits
@@ -198,6 +203,9 @@ pfrt_apex_3b/
 │   ├── frontier_2026_upgrades.py                    # BF16+SR, Joint TaH2, ALP+KV4-RL, FTPO, DenseSteer
 │   ├── frontier_trace_curator.py                    # 5-pillar verifiable trajectory & anti-slop curator
 │   ├── antislop_suite_200.py                        # 200-prompt ungameable Anti-Slop/Sycophancy suite + FTPO + 12 KB Steer
+│   ├── vibecoder_trace_curator.py                   # Q-007(1): 5-slice Vibe-Coder/3D/Canvas/Web/SVG/Full-Stack curator (10K-15K traces)
+│   ├── browser_visual_rlvr.py                       # Q-007(2): Headless Chromium/Playwright SwiftShader visual/motion/layout RLVR verifier
+│   ├── vibecoder_gauntlet_50.py                     # Q-007(3): 50-Prompt Streamer & Vibe-Coder Gauntlet + offline-only Kaggle aesthetic judge
 │   ├── chaos_redteam_suite.py                       # 8-Gate adversarial Chaos Red-Team verification suite
 │   ├── quant_ops.py                                 # FP32 absmean, KOTMS, E2M-ATQ, BITCOS, I2_S, TerMA, ResidualQuant
 │   ├── model_jax.py                                 # Unified JAX + NumPy v2.5 PFR-T-Apex model
@@ -215,7 +223,7 @@ pfrt_apex_3b/
 │   ├── stage2_tpu_v5e8_trainer.py                   # Stage 2 TPU v5e-8 XLA SPMD trainer
 │   ├── stage2_3_post_train.py                       # OPD, OPSD, OISD, TerMA, TaH2, L-PRM, RLVR/TTRL-GRPO
 │   ├── modal_h100_rl_harness.py                     # Goldilocks sandbox RLVR & anti-bloat reward harness
-│   ├── adaptive_ttt_controller.py                   # Adaptive test-time loop router & PRMV consensus
+│   ├── adaptive_ttt_controller.py                   # Adaptive test-time loop router, PRMV consensus & Stage 6 VisualRenderRepairLoop
 │   ├── stage4_surgical.py                           # MIT WSP, LoopedWSP, SkillVec, ALTER/LOKI, SEAL, .mfit.bin
 │   ├── stage5_beyond_posttrain.py                   # Sigma-Delta Sampler, RLT, SFPRM, LED, Final-Loop Branching
 │   ├── stage6_eval_scorecard.py                     # Stage 6 3-Tier Evaluator, Blind Pairwise Judge & Contamination Audit (v3)
@@ -235,7 +243,7 @@ pfrt_apex_3b/
 │       ├── frontier_2026.rs                         # DenseSteerVec (DSTR 12 KB), AntislopBacktracker, Kv4RlBlock
 │       └── main.rs                                  # 6-subcommand CLI binary
 └── tests/
-    └── e2e_verify_apex.py                           # 6-Gate (58-check) automated static, math, checkpoint, smoke, Rust & Wave-2 QA suite
+    └── e2e_verify_apex.py                           # 6-Gate (63-check) automated static, math, checkpoint, smoke, Rust, Q-006 & Q-007 QA suite
 ```
 
 ## Author, License & Verified Citations

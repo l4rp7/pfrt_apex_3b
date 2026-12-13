@@ -666,6 +666,14 @@ def run_gate_1_static_security() -> GateResult:
             if _FORBIDDEN_TOKEN in line_txt.lower():
                 violations.append(f"{rel}:{lineno} toml_occurrence")
 
+    gpu_kernel_files = [p for p in all_files if p.suffix in (".cu", ".metal")]
+    for k_path in gpu_kernel_files:
+        rel = str(k_path.relative_to(REPO_ROOT))
+        k_text = k_path.read_text(encoding="utf-8", errors="ignore")
+        for lineno, line_txt in enumerate(k_text.splitlines(), 1):
+            if _FORBIDDEN_TOKEN in line_txt.lower():
+                violations.append(f"{rel}:{lineno} gpu_kernel_occurrence")
+
     json_files = [p for p in all_files if p.suffix == ".json"]
     for json_path in json_files:
         rel = str(json_path.relative_to(REPO_ROOT))
@@ -2832,6 +2840,7 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         and bool(cej.get("kill_switch_ok", False))
         and bool(cej.get("code_sandbox_ok", False))
         and bool(cej.get("terminal_sandbox_ok", False))
+        and bool(cej.get("browser_sandbox_ok", False))
         and bool(cej.get("bf16_sr_ok", False))
     )
     checks.append(
@@ -2956,6 +2965,7 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         and bool(p1j.get("passed", False))
         and bool(p1_b.get("fits_kaggle_20gb", False))
         and bool(p1_b.get("fits_p100_vram", False))
+        and bool(p1j.get("vibecoder_5slice", {}).get("passed", False))
     )
     checks.append(
         CheckResult(
@@ -2996,9 +3006,148 @@ def run_gate_6_v25_stage456_trc_demo_rust_parity(
         )
     )
 
+    # ------------------------------------------------------------------
+    # 6AA. Q-007(1) Vibe-Coder 5-Slice Trace Curator (3D/Canvas/Web/SVG/Full-Stack)
+    # ------------------------------------------------------------------
+    rc_vc, vcj, err_vc, ms_vc = _run_py_selftest(PYTHON_DIR / "apex" / "vibecoder_trace_curator.py")
+    vc_ok = (
+        rc_vc == 0
+        and bool(vcj.get("passed", False))
+        and float(vcj.get("golden_accept_rate", 0.0)) == 1.0
+        and float(vcj.get("adversarial_reject_rate", 0.0)) == 1.0
+    )
+    checks.append(
+        CheckResult(
+            name="vibecoder_trace_curator_5slice_selftest",
+            passed=vc_ok,
+            detail=(
+                f"rc={rc_vc}, golden={vcj.get('golden_accepted')}/{vcj.get('golden_total')} "
+                f"({vcj.get('golden_accept_rate')}), adversarial_rej={vcj.get('adversarial_rejected')}/"
+                f"{vcj.get('adversarial_total')} ({vcj.get('adversarial_reject_rate')}), "
+                f"gzip_rows={vcj.get('gzip_roundtrip_rows')}, elapsed={ms_vc:.0f}ms"
+                + (f" err={err_vc[:100]}" if rc_vc != 0 else "")
+            ),
+            metrics={"vibecoder_golden_accept": vcj.get("golden_accept_rate")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6AB. Q-007(2) Headless-Browser Visual, Motion & Layout RLVR Verifier
+    # ------------------------------------------------------------------
+    rc_bv, bvj, err_bv, ms_bv = _run_py_selftest(PYTHON_DIR / "apex" / "browser_visual_rlvr.py")
+    bv_rew = bvj.get("rewards", {}) if isinstance(bvj, dict) else {}
+    bv_ok = (
+        rc_bv == 0
+        and bool(bvj.get("passed", False))
+        and float(bv_rew.get("clean_2d_canvas", 0.0)) >= 0.85
+        and float(bv_rew.get("clean_3d_threejs", 0.0)) >= 0.85
+        and float(bv_rew.get("js_webgl_error_page", 1.0)) <= 0.10
+        and float(bv_rew.get("slop_purple_lorem_cards", 1.0)) < 0.35
+    )
+    checks.append(
+        CheckResult(
+            name="browser_visual_rlvr_selftest",
+            passed=bv_ok,
+            detail=(
+                f"rc={rc_bv}, canvas2d={bv_rew.get('clean_2d_canvas')}, "
+                f"threejs3d={bv_rew.get('clean_3d_threejs')}, editorial={bv_rew.get('clean_editorial_web')}, "
+                f"js_err={bv_rew.get('js_webgl_error_page')}, slop={bv_rew.get('slop_purple_lorem_cards')}, "
+                f"elapsed={ms_bv:.0f}ms"
+                + (f" err={err_bv[:100]}" if rc_bv != 0 else "")
+            ),
+            metrics={"browser_rlvr_threejs": bv_rew.get("clean_3d_threejs")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6AC. Q-007(3) 50-Prompt Streamer & Vibe-Coder Gauntlet + Blind Aesthetic Judge
+    # ------------------------------------------------------------------
+    rc_vg, vgj, err_vg, ms_vg = _run_py_selftest(PYTHON_DIR / "apex" / "vibecoder_gauntlet_50.py")
+    vg_bots = vgj.get("adversarial_bots", {}) if isinstance(vgj, dict) else {}
+    vg_bot_max = max(
+        (float(vg_bots.get(k, {}).get("pass_rate", 1.0)) for k in vg_bots),
+        default=1.0,
+    )
+    vg_ok = (
+        rc_vg == 0
+        and vgj.get("status") == "PASS"
+        and int(vgj.get("total_prompts", 0)) == 50
+        and int(vgj.get("unique_sha256_decontamination_hashes", 0)) == 50
+        and float(vgj.get("oracle_pass_rate", 0.0)) == 1.0
+        and vg_bot_max == 0.0
+        and bool(vgj.get("offline_eval_only_guard", False))
+    )
+    checks.append(
+        CheckResult(
+            name="vibecoder_gauntlet_50_selftest",
+            passed=vg_ok,
+            detail=(
+                f"rc={rc_vg}, prompts={vgj.get('total_prompts')}, "
+                f"decon_hashes={vgj.get('unique_sha256_decontamination_hashes')}, "
+                f"oracle={vgj.get('oracle_pass_rate')}, bot_max={vg_bot_max}, "
+                f"offline_judge_guard={vgj.get('offline_eval_only_guard')}, elapsed={ms_vg:.0f}ms"
+                + (f" err={err_vg[:100]}" if rc_vg != 0 else "")
+            ),
+            metrics={"vibecoder_gauntlet_oracle": vgj.get("oracle_pass_rate")},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6AD. Q-006(1) Fused CUDA & Triton .pfrt v2.5 Bit-Exact Parity Suite
+    # ------------------------------------------------------------------
+    rc_ct, ctj, err_ct, ms_ct = _run_py_selftest(REPO_ROOT / "kernels" / "cuda_triton" / "pfrt_triton_kernels.py")
+    ct_ok = (
+        rc_ct == 0
+        and bool(ctj.get("all_passed", False))
+        and float(ctj.get("i2s_parity", {}).get("unpack_max_diff", 1.0)) == 0.0
+        and float(ctj.get("bitcos_parity", {}).get("unpack_max_diff", 1.0)) == 0.0
+        and int(ctj.get("cow_best_of_16", {}).get("prompt_duplication_bytes", 1)) == 0
+    )
+    checks.append(
+        CheckResult(
+            name="cuda_triton_pfrt_v25_parity_selftest",
+            passed=ct_ok,
+            detail=(
+                f"rc={rc_ct}, i2s_diff={ctj.get('i2s_parity', {}).get('unpack_max_diff')}, "
+                f"bitcos_diff={ctj.get('bitcos_parity', {}).get('unpack_max_diff')}, "
+                f"kv4_cos={ctj.get('kv4_rl_block', {}).get('attention_output_cosine')}, "
+                f"cow_dup={ctj.get('cow_best_of_16', {}).get('prompt_duplication_bytes')}B, elapsed={ms_ct:.0f}ms"
+                + (f" err={err_ct[:100]}" if rc_ct != 0 else "")
+            ),
+            metrics={"cuda_triton_all_passed": bool(ctj.get("all_passed", False))},
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 6AE. Q-006(2) Fused Apple Silicon Metal & MLX .pfrt v2.5 Bit-Exact Parity Suite
+    # ------------------------------------------------------------------
+    rc_mm, mmj, err_mm, ms_mm = _run_py_selftest(REPO_ROOT / "kernels" / "metal_mlx" / "pfrt_mlx_runtime.py")
+    mm_tests = mmj.get("tests", {}) if isinstance(mmj, dict) else {}
+    mm_ok = (
+        rc_mm == 0
+        and bool(mmj.get("all_passed", False))
+        and bool(mm_tests.get("metal_source_audit", {}).get("ok", False))
+        and float(mm_tests.get("pfrt_v25_binary_mmap_parity", {}).get("max_abs_diff", 1.0)) == 0.0
+        and int(mm_tests.get("kv4_cow_best_of_16_parity", {}).get("prefix_dup_bytes", 1)) == 0
+    )
+    checks.append(
+        CheckResult(
+            name="metal_mlx_pfrt_v25_parity_selftest",
+            passed=mm_ok,
+            detail=(
+                f"rc={rc_mm}, metal_ok={mm_tests.get('metal_source_audit', {}).get('ok')}, "
+                f"mmap_diff={mm_tests.get('pfrt_v25_binary_mmap_parity', {}).get('max_abs_diff')}, "
+                f"kv4_cos={mm_tests.get('kv4_cow_best_of_16_parity', {}).get('kv4_vs_fp32_attn_cosine')}, "
+                f"cow_dup={mm_tests.get('kv4_cow_best_of_16_parity', {}).get('prefix_dup_bytes')}B, elapsed={ms_mm:.0f}ms"
+                + (f" err={err_mm[:100]}" if rc_mm != 0 else "")
+            ),
+            metrics={"metal_mlx_all_passed": bool(mmj.get("all_passed", False))},
+        )
+    )
+
     return GateResult(
         gate_id=6,
-        title="Full v2.5 + Stage 4/5/6/7 + Anti-Slop 200 + Chaos Red-Team + Rust Parity Gate",
+        title="Full v2.5 + Stage 4/5/6/7 + Q-006 Kernels + Q-007 Vibe-Coder + Chaos + Rust Parity Gate",
         passed=all(c.passed for c in checks),
         elapsed_s=time.perf_counter() - t0,
         checks=checks,
